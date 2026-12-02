@@ -7,6 +7,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { z } from "zod";
 import { AcpRunner, type ActiveAcpTaskHandle } from "../acp-runner/index.js";
+import { upsertPeerInAgyMcpConfig } from "../cli-ops/mcp-config.js";
 import { getAgyMeshPaths } from "../config/paths.js";
 import {
   generateNodeToken,
@@ -197,6 +198,9 @@ export interface MeshServerOptions {
   stateDir?: string;
   cliScriptPath?: string;
   enableUi?: boolean;
+  /** When true, also registers newly PIN-paired peers in official agy's mcp_config.json. */
+  updateAgyMcpConfigOnPair?: boolean;
+  mcpConfigPath?: string;
   /** Optional test hook: route delegated tasks to an in-process ACP AgentApp. */
   inProcessAgentFactory?: () => acp.AgentApp;
 }
@@ -214,6 +218,8 @@ export class MeshServer {
   private readonly screenshotsDir: string;
   private readonly cliScriptPath: string;
   private readonly enableUi: boolean;
+  private readonly updateAgyMcpConfigOnPair: boolean;
+  private readonly mcpConfigPath: string;
   private readonly inProcessAgentFactory?: () => acp.AgentApp;
   private readonly activeHandles = new Map<string, ActiveAcpTaskHandle>();
   private readonly startedAtMs = Date.now();
@@ -226,10 +232,12 @@ export class MeshServer {
     this.config = config;
     this.configFile = options.configFile;
     this.enableUi = options.enableUi ?? true;
+    this.updateAgyMcpConfigOnPair = options.updateAgyMcpConfigOnPair ?? false;
     this.inProcessAgentFactory = options.inProcessAgentFactory;
 
     const paths = getAgyMeshPaths({ stateDir: options.stateDir });
     this.screenshotsDir = paths.screenshotsDir;
+    this.mcpConfigPath = options.mcpConfigPath ?? paths.agyGlobalMcpConfig;
     this.cliScriptPath =
       options.cliScriptPath ?? path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([a-zA-Z]:)/, "$1")), "..", "cli.js");
 
@@ -436,6 +444,13 @@ export class MeshServer {
 
       if (this.configFile) {
         saveNodeConfig(this.configFile, this.config);
+      }
+      if (this.updateAgyMcpConfigOnPair) {
+        upsertPeerInAgyMcpConfig({
+          mcpConfigPath: this.mcpConfigPath,
+          peerNodeId: body.callerNodeId,
+          cliScriptPath: this.cliScriptPath,
+        });
       }
 
       const addr = this.getAddress();

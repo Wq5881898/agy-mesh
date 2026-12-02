@@ -143,6 +143,7 @@ async function main(): Promise<void> {
       stateDir: paths.stateDir,
       cliScriptPath: path.resolve(THIS_CLI_PATH),
       enableUi: !args.includes("--no-ui"),
+      updateAgyMcpConfigOnPair: true,
     });
 
     const addr = await server.start();
@@ -233,6 +234,7 @@ async function main(): Promise<void> {
         stateDir: paths.stateDir,
         cliScriptPath: path.resolve(THIS_CLI_PATH),
         enableUi: false,
+        updateAgyMcpConfigOnPair: true,
       });
       const addr = await server.start();
       const win = server.openPairingWindow(ttl);
