@@ -6,7 +6,12 @@ import type * as acp from "@agentclientprotocol/sdk";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { z } from "zod";
-import { AcpRunner, type ActiveAcpTaskHandle } from "../acp-runner/index.js";
+import {
+  AcpRunner,
+  buildGrantedHostOpsAllowlist,
+  type ActiveAcpTaskHandle,
+  type AutoApproveMcpTool,
+} from "../acp-runner/index.js";
 import { upsertPeerInAgyMcpConfig } from "../cli-ops/mcp-config.js";
 import { getAgyMeshPaths } from "../config/paths.js";
 import {
@@ -1074,14 +1079,17 @@ export class MeshServer {
 
     // Inject ONLY the caller peer MCP when reverse host_ops is granted (avoids #1530 tool budget bloat)
     const scopedMcpServers = [];
+    const autoApproveMcpTools: AutoApproveMcpTool[] = [];
     if (args.grant_host_ops !== "none") {
       const callerPeer = this.config.peers.find((p) => p.nodeId === callerNodeId);
       if (callerPeer) {
+        const serverName = `peer-${callerNodeId}`;
         scopedMcpServers.push({
-          name: `peer-${callerNodeId}`,
+          name: serverName,
           command: process.execPath,
           args: [this.cliScriptPath, ...formatPeerChainArgs(callerNodeId, nextChain, taskId)],
         });
+        autoApproveMcpTools.push(...buildGrantedHostOpsAllowlist(serverName, args.grant_host_ops));
       }
     }
 
@@ -1109,6 +1117,7 @@ export class MeshServer {
       timeoutSeconds: remainingTimeoutSec,
       idleWatchdogSeconds: this.config.watchdogIdleSeconds,
       scopedMcpServers,
+      autoApproveMcpTools,
       attachments: args.attachments?.map((a) => ({
         mimeType: a.mime_type,
         base64Data: a.base64_data,

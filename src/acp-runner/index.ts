@@ -203,6 +203,53 @@ export interface AcpScopedMcpServer {
   env?: Array<{ name: string; value: string }>;
 }
 
+export interface AutoApproveMcpTool {
+  serverName: string;
+  toolName: string;
+}
+
+/**
+ * Computes the exact least-privilege reverse host-ops MCP tool allowlist for a delegated task
+ * based on the caller's explicit `grant_host_ops` grant. Never auto-approves `task_submit`,
+ * `task_cancel`, or arbitrary shell tools.
+ */
+export function buildGrantedHostOpsAllowlist(
+  serverName: string,
+  grantHostOps: "none" | "readonly" | "verify" | "readwrite",
+): AutoApproveMcpTool[] {
+  if (grantHostOps === "none") {
+    return [];
+  }
+  const tools = ["node_info", "host_list", "host_read", "host_screenshot"];
+  if (grantHostOps === "verify" || grantHostOps === "readwrite") {
+    tools.push("host_run_command");
+  }
+  if (grantHostOps === "readwrite") {
+    tools.push("host_edit");
+  }
+  return tools.map((toolName) => ({ serverName, toolName }));
+}
+
+export function isPermissionTitleAutoApproved(
+  title: string | undefined | null,
+  allowlist: AutoApproveMcpTool[] | undefined,
+): boolean {
+  if (!title || !allowlist || allowlist.length === 0) {
+    return false;
+  }
+  const candidate = title.trim().replace(/^Run\s+/i, "").trim();
+  for (const entry of allowlist) {
+    const exactMcp = `mcp_${entry.serverName}_${entry.toolName}`;
+    const underscoredServer = entry.serverName.replace(/[^a-zA-Z0-9_]/g, "_");
+    const altMcp = `mcp_${underscoredServer}_${entry.toolName}`;
+    const slashForm = `${entry.serverName}/${entry.toolName}`;
+    if (candidate === exactMcp || candidate === altMcp || candidate === slashForm) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export interface AcpRunRequest {
   taskId: string;
   cwd: string;
@@ -213,6 +260,8 @@ export interface AcpRunRequest {
   sandbox?: boolean;
   /** Only inject the peer MCP needed for this task (avoids ForceAllToolsEager #1530 eviction). */
   scopedMcpServers?: AcpScopedMcpServer[];
+  /** Strict allowlist of caller-granted reverse host-ops MCP tools eligible for allow_once auto-approval. */
+  autoApproveMcpTools?: AutoApproveMcpTool[];
   attachments?: Array<{
     mimeType: string;
     base64Data: string;
@@ -337,7 +386,21 @@ export class AcpRunner {
         const clientApp = acp
           .client({ name: "agy-mesh" })
           .onRequest(acp.methods.client.session.requestPermission, async (ctx) => {
+            watchdog.touch();
             const title = ctx.params.toolCall?.title || "unspecified tool operation";
+            if (isPermissionTitleAutoApproved(title, request.autoApproveMcpTools)) {
+              const allowOption =
+                ctx.params.options?.find((opt) => opt.kind === "allow_once") ??
+                ctx.params.options?.find((opt) => opt.kind === "allow_always");
+              if (allowOption) {
+                return {
+                  outcome: {
+                    outcome: "selected",
+                    optionId: allowOption.optionId,
+                  },
+                };
+              }
+            }
             needsApprovalReason = `Unapproved operation requested by agent: ${title}`;
             // Per design section 6.4: never block indefinitely on an invisible terminal prompt.
             // Cancel the permission prompt so the turn terminates cleanly with `needs_approval`.

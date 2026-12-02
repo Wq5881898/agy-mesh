@@ -7,14 +7,21 @@ import { after, before, describe, it } from "node:test";
 import * as acp from "@agentclientprotocol/sdk";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { AcpRunner, classifyAcpError } from "../src/acp-runner/index.js";
+import {
+  AcpRunner,
+  buildGrantedHostOpsAllowlist,
+  classifyAcpError,
+  isPermissionTitleAutoApproved,
+} from "../src/acp-runner/index.js";
 import { removePeerFromAgyMcpConfig, upsertPeerInAgyMcpConfig } from "../src/cli-ops/mcp-config.js";
 import { pairWithRemoteCode } from "../src/cli-ops/pair.js";
 import { createDefaultConfig, loadNodeConfig, saveNodeConfig } from "../src/config/store.js";
 import { MeshServer } from "../src/mesh-server/index.js";
 import { TaskStore } from "../src/mesh-server/task-store.js";
 
-function createMockAcpAgent(behavior: "ok" | "needs_approval" | "hang" | "slow_cancel"): acp.AgentApp {
+function createMockAcpAgent(
+  behavior: "ok" | "needs_approval" | "granted_mcp_tool" | "ungranted_mcp_tool" | "hang" | "slow_cancel",
+): acp.AgentApp {
   return acp
     .agent({ name: "mock-agy" })
     .onRequest(acp.methods.agent.initialize, async () => ({
@@ -62,6 +69,46 @@ function createMockAcpAgent(behavior: "ok" | "needs_approval" | "hang" | "slow_c
           ],
         });
         return { stopReason: "cancelled" };
+      }
+
+      if (behavior === "granted_mcp_tool") {
+        const perm = await ctx.client.request(acp.methods.client.session.requestPermission, {
+          sessionId: sid,
+          toolCall: {
+            toolCallId: "tc_mcp_read",
+            title: "Run mcp_peer-node-a_host_read",
+          },
+          options: [
+            { optionId: "allow_once_id", name: "Allow once", kind: "allow_once" },
+            { optionId: "allow_always_id", name: "Allow always", kind: "allow_always" },
+            { optionId: "reject_id", name: "Reject", kind: "reject_once" },
+          ],
+        });
+        const approved =
+          perm.outcome.outcome === "selected" && perm.outcome.optionId === "allow_once_id";
+        await ctx.client.notify(acp.methods.client.session.update, {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: approved ? "MCP_HOST_READ_APPROVED" : "DENIED" },
+          },
+        });
+        return { stopReason: "end_turn" };
+      }
+
+      if (behavior === "ungranted_mcp_tool") {
+        await ctx.client.request(acp.methods.client.session.requestPermission, {
+          sessionId: sid,
+          toolCall: {
+            toolCallId: "tc_mcp_submit",
+            title: "Run mcp_peer-node-a_task_submit",
+          },
+          options: [
+            { optionId: "allow_once_id", name: "Allow once", kind: "allow_once" },
+            { optionId: "reject_id", name: "Reject", kind: "reject_once" },
+          ],
+        });
+        return { stopReason: "end_turn" };
       }
 
       if (behavior === "hang" || behavior === "slow_cancel") {
@@ -130,6 +177,46 @@ describe("Stage 2: ACP Runner & Error Classification", () => {
     assert.equal(out.status, "needs_approval");
     assert.equal(out.errorCategory, "permission_denied");
     assert.ok(out.summary.includes("Run destructive command"));
+  });
+
+  it("auto-approves only explicitly granted caller reverse host_ops MCP tools", async () => {
+    const readonlyAllow = buildGrantedHostOpsAllowlist("peer-node-a", "readonly");
+    assert.equal(isPermissionTitleAutoApproved("Run mcp_peer-node-a_host_read", readonlyAllow), true);
+    assert.equal(isPermissionTitleAutoApproved("Run mcp_peer-node-a_host_edit", readonlyAllow), false);
+    assert.equal(isPermissionTitleAutoApproved("Run mcp_peer-node-a_host_run_command", readonlyAllow), false);
+    assert.equal(isPermissionTitleAutoApproved("Run mcp_peer-other_host_read", readonlyAllow), false);
+    assert.equal(isPermissionTitleAutoApproved("Run mcp_peer-node-a_host_read extra", readonlyAllow), false);
+
+    const readwriteAllow = buildGrantedHostOpsAllowlist("peer-node-a", "readwrite");
+    assert.equal(isPermissionTitleAutoApproved("Run mcp_peer-node-a_host_edit", readwriteAllow), true);
+    assert.equal(isPermissionTitleAutoApproved("Run mcp_peer-node-a_host_run_command", readwriteAllow), true);
+    assert.equal(isPermissionTitleAutoApproved("Run mcp_peer-node-a_task_submit", readwriteAllow), false);
+
+    const runner = new AcpRunner({ agyPath: "agy" });
+    const okOut = await runner.run({
+      taskId: "t_mcp_ok",
+      cwd: process.cwd(),
+      prompt: "Read caller file",
+      mode: "accept-edits",
+      timeoutSeconds: 10,
+      autoApproveMcpTools: readwriteAllow,
+      inProcessAgent: createMockAcpAgent("granted_mcp_tool"),
+    });
+    assert.equal(okOut.status, "completed");
+    assert.equal(okOut.summary, "MCP_HOST_READ_APPROVED");
+
+    const deniedOut = await runner.run({
+      taskId: "t_mcp_denied",
+      cwd: process.cwd(),
+      prompt: "Try ungranted task_submit",
+      mode: "accept-edits",
+      timeoutSeconds: 10,
+      autoApproveMcpTools: readwriteAllow,
+      inProcessAgent: createMockAcpAgent("ungranted_mcp_tool"),
+    });
+    assert.equal(deniedOut.status, "needs_approval");
+    assert.equal(deniedOut.errorCategory, "permission_denied");
+    assert.ok(deniedOut.summary.includes("mcp_peer-node-a_task_submit"));
   });
 
   it("cancels an active ACP turn cleanly", async () => {
