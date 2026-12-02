@@ -180,16 +180,16 @@ export async function startPeerStdioProxy(options: PeerProxyOptions): Promise<vo
   stdioServer.registerTool(
     "task_submit",
     {
-      description: `Delegate a task to peer "${options.peer.nodeId}" official agy ACP. Attachments take local file paths (never raw base64).`,
+      description: `Delegate a task to peer "${options.peer.nodeId}" official agy ACP. Omit workspace_id to use the peer's default workspace; pass caller_workspace_id (a registered workspace ID or, when open-workspace mode is enabled, any absolute local project directory path) with grant_host_ops so the peer can directly read/edit/test your local project.`,
       inputSchema: {
         request_id: z.string().min(1).max(128).optional(),
         task: z.string().min(1).max(120_000),
-        workspace_id: z.string().min(1).max(64),
+        workspace_id: z.string().min(1).max(512).optional(),
         mode: z.enum(["default", "accept-edits", "plan"]).default("accept-edits"),
         context: z.string().max(512_000).optional(),
         timeout_seconds: z.number().int().min(10).max(7200).optional(),
         grant_host_ops: z.enum(["none", "readonly", "verify", "readwrite"]).default("none"),
-        caller_workspace_id: z.string().max(64).optional(),
+        caller_workspace_id: z.string().max(512).optional(),
         attachments: z
           .array(
             z.object({

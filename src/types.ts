@@ -69,6 +69,10 @@ export interface NodeConfig {
   maxDelegationDepth: number;
   defaultTaskTimeoutSeconds: number;
   watchdogIdleSeconds: number;
+  /** When true, any existing local directory path may be used as workspace_id without pre-registering in workspaces[]. Default false. */
+  allowAnyWorkspace?: boolean;
+  /** Default access level applied to ad-hoc directory paths when allowAnyWorkspace is true (defaults to "readwrite"). */
+  defaultOpenWorkspaceAccess?: WorkspaceAccess;
   workspaces: WorkspaceDefinition[];
   peers: PeerDefinition[];
   inboundClients: InboundClientCredential[];

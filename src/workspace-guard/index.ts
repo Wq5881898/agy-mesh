@@ -42,14 +42,29 @@ export class WorkspaceGuardError extends Error {
   }
 }
 
+export interface WorkspaceGuardOptions {
+  /** When true, any existing absolute directory path is accepted as a workspace_id without pre-registration. */
+  allowAnyWorkspace?: boolean;
+  /** Access level for ad-hoc directories when allowAnyWorkspace is true (default: "readwrite"). */
+  defaultOpenWorkspaceAccess?: WorkspaceAccess;
+}
+
 export class WorkspaceGuard {
   private readonly workspaces = new Map<string, WorkspaceDefinition & { canonicalRoot: string }>();
   private readonly leases = new Map<string, WriteLease>();
+  private readonly allowAnyWorkspace: boolean;
+  private readonly defaultOpenWorkspaceAccess: WorkspaceAccess;
 
-  constructor(definitions: WorkspaceDefinition[]) {
+  constructor(definitions: WorkspaceDefinition[], options: WorkspaceGuardOptions = {}) {
+    this.allowAnyWorkspace = options.allowAnyWorkspace ?? false;
+    this.defaultOpenWorkspaceAccess = options.defaultOpenWorkspaceAccess ?? "readwrite";
     for (const def of definitions) {
       this.register(def);
     }
+  }
+
+  isOpenWorkspaceMode(): boolean {
+    return this.allowAnyWorkspace;
   }
 
   register(def: WorkspaceDefinition): void {
@@ -77,13 +92,54 @@ export class WorkspaceGuard {
 
   getWorkspace(workspaceId: string): WorkspaceDefinition & { canonicalRoot: string } {
     const ws = this.workspaces.get(workspaceId);
-    if (!ws) {
-      throw new WorkspaceGuardError(
-        "WORKSPACE_NOT_FOUND",
-        `Unknown workspace_id: "${workspaceId}"`,
-      );
+    if (ws) {
+      return ws;
     }
-    return ws;
+
+    if (this.allowAnyWorkspace) {
+      const trimmed = typeof workspaceId === "string" ? workspaceId.trim() : "";
+      if (trimmed.length === 0 || trimmed.includes("\0")) {
+        throw new WorkspaceGuardError("INVALID_PATH", "Invalid workspace path.");
+      }
+      const looksAbsolute = path.isAbsolute(trimmed) || /^[a-zA-Z]:[\\/]/.test(trimmed);
+      if (!looksAbsolute) {
+        throw new WorkspaceGuardError(
+          "WORKSPACE_NOT_FOUND",
+          `Unknown workspace_id "${workspaceId}". Pass a registered workspace ID or an absolute directory path.`,
+        );
+      }
+      const resolved = path.resolve(trimmed);
+      if (!fs.existsSync(resolved)) {
+        throw new WorkspaceGuardError(
+          "WORKSPACE_NOT_FOUND",
+          `Workspace directory does not exist: ${resolved}`,
+        );
+      }
+      const stat = fs.statSync(resolved);
+      if (!stat.isDirectory()) {
+        throw new WorkspaceGuardError(
+          "WORKSPACE_NOT_FOUND",
+          `Workspace path is not a directory: ${resolved}`,
+        );
+      }
+      const canonicalRoot = fs.realpathSync.native(resolved);
+      return {
+        id: workspaceId,
+        path: resolved,
+        canonicalRoot,
+        access: this.defaultOpenWorkspaceAccess,
+      };
+    }
+
+    throw new WorkspaceGuardError(
+      "WORKSPACE_NOT_FOUND",
+      `Unknown workspace_id: "${workspaceId}"`,
+    );
+  }
+
+  private getLeaseKey(workspaceId: string): string {
+    const ws = this.getWorkspace(workspaceId);
+    return process.platform === "win32" ? ws.canonicalRoot.toLowerCase() : ws.canonicalRoot;
   }
 
   assertAccess(workspaceId: string, operation: RequiredOperation): void {
@@ -205,7 +261,8 @@ export class WorkspaceGuard {
     nowMs = Date.now(),
   ): WriteLease {
     this.assertAccess(workspaceId, "write");
-    const existing = this.leases.get(workspaceId);
+    const leaseKey = this.getLeaseKey(workspaceId);
+    const existing = this.leases.get(leaseKey);
     if (existing && existing.expiresAtMs > nowMs && existing.holderId !== holderId) {
       throw new WorkspaceGuardError(
         "WRITE_LEASE_CONFLICT",
@@ -218,13 +275,14 @@ export class WorkspaceGuard {
       acquiredAtMs: existing?.holderId === holderId ? existing.acquiredAtMs : nowMs,
       expiresAtMs: nowMs + ttlMs,
     };
-    this.leases.set(workspaceId, lease);
+    this.leases.set(leaseKey, lease);
     return lease;
   }
 
   assertWriteLease(workspaceId: string, holderId: string, nowMs = Date.now()): void {
     this.assertAccess(workspaceId, "write");
-    const existing = this.leases.get(workspaceId);
+    const leaseKey = this.getLeaseKey(workspaceId);
+    const existing = this.leases.get(leaseKey);
     if (existing && existing.expiresAtMs > nowMs && existing.holderId !== holderId) {
       throw new WorkspaceGuardError(
         "WRITE_LEASE_CONFLICT",
@@ -234,18 +292,20 @@ export class WorkspaceGuard {
   }
 
   releaseWriteLease(workspaceId: string, holderId: string): boolean {
-    const existing = this.leases.get(workspaceId);
+    const leaseKey = this.getLeaseKey(workspaceId);
+    const existing = this.leases.get(leaseKey);
     if (!existing || existing.holderId !== holderId) {
       return false;
     }
-    this.leases.delete(workspaceId);
+    this.leases.delete(leaseKey);
     return true;
   }
 
   getActiveLease(workspaceId: string, nowMs = Date.now()): WriteLease | null {
-    const existing = this.leases.get(workspaceId);
+    const leaseKey = this.getLeaseKey(workspaceId);
+    const existing = this.leases.get(leaseKey);
     if (!existing || existing.expiresAtMs <= nowMs) {
-      this.leases.delete(workspaceId);
+      this.leases.delete(leaseKey);
       return null;
     }
     return existing;

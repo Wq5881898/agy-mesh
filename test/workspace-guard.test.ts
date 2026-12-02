@@ -110,4 +110,39 @@ describe("WorkspaceGuard", () => {
     assert.ok(fs.existsSync(inbox));
     assert.ok(inbox.includes(".agy-mesh"));
   });
+
+  it("supports opt-in allowAnyWorkspace mode while preserving path traversal and write-lease guards", () => {
+    const adhocDir = path.join(tmpBase, "project with spaces");
+    fs.mkdirSync(adhocDir, { recursive: true });
+    fs.writeFileSync(path.join(adhocDir, "notes.txt"), "hello", "utf8");
+
+    // Default strict mode rejects unregistered absolute paths
+    const strictGuard = new WorkspaceGuard([]);
+    assert.throws(
+      () => strictGuard.getWorkspace(adhocDir),
+      (err: unknown) => err instanceof WorkspaceGuardError && err.code === "WORKSPACE_NOT_FOUND",
+    );
+
+    // Opt-in open mode accepts existing absolute directory paths directly
+    const openGuard = new WorkspaceGuard([], {
+      allowAnyWorkspace: true,
+      defaultOpenWorkspaceAccess: "readwrite",
+    });
+    const resolved = openGuard.resolvePath(adhocDir, "notes.txt", { mustExist: true });
+    assert.equal(resolved.relativePath, "notes.txt");
+
+    // Traversal outside the ad-hoc directory is still blocked
+    assert.throws(
+      () => openGuard.resolvePath(adhocDir, "../outside/secret.txt"),
+      (err: unknown) => err instanceof WorkspaceGuardError && err.code === "PATH_OUTSIDE_WORKSPACE",
+    );
+
+    // Write leases normalize by canonical path across different path spellings
+    const slashVariant = adhocDir.split(path.sep).join("/");
+    openGuard.acquireWriteLease(adhocDir, "peer-a", 60_000, 1_000);
+    assert.throws(
+      () => openGuard.acquireWriteLease(slashVariant, "peer-b", 60_000, 2_000),
+      (err: unknown) => err instanceof WorkspaceGuardError && err.code === "WRITE_LEASE_CONFLICT",
+    );
+  });
 });

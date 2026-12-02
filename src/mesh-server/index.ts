@@ -221,6 +221,7 @@ export class MeshServer {
 
   private readonly configFile?: string;
   private readonly screenshotsDir: string;
+  private readonly scratchWorkspaceDir: string;
   private readonly cliScriptPath: string;
   private readonly enableUi: boolean;
   private readonly updateAgyMcpConfigOnPair: boolean;
@@ -242,11 +243,15 @@ export class MeshServer {
 
     const paths = getAgyMeshPaths({ stateDir: options.stateDir });
     this.screenshotsDir = paths.screenshotsDir;
+    this.scratchWorkspaceDir = path.join(paths.stateDir, "scratch-workspace");
     this.mcpConfigPath = options.mcpConfigPath ?? paths.agyGlobalMcpConfig;
     this.cliScriptPath =
       options.cliScriptPath ?? path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([a-zA-Z]:)/, "$1")), "..", "cli.js");
 
-    this.guard = new WorkspaceGuard(config.workspaces);
+    this.guard = new WorkspaceGuard(config.workspaces, {
+      allowAnyWorkspace: config.allowAnyWorkspace,
+      defaultOpenWorkspaceAccess: config.defaultOpenWorkspaceAccess,
+    });
     this.taskStore = new TaskStore(paths.tasksDir);
     this.hostOps = new HostOps({
       guard: this.guard,
@@ -684,6 +689,7 @@ export class MeshServer {
           maxTaskSlots: this.config.maxTaskSlots,
           activeTasks: this.taskStore.getActiveTasks().length,
           busy: this.taskStore.getActiveTasks().length >= this.config.maxTaskSlots,
+          allowAnyWorkspace: this.guard.isOpenWorkspaceMode(),
           workspaces: this.guard.listWorkspaces().map((w) => ({
             id: w.id,
             access: w.access,
@@ -701,12 +707,12 @@ export class MeshServer {
         inputSchema: {
           request_id: z.string().min(1).max(128),
           task: z.string().min(1).max(120_000),
-          workspace_id: z.string().min(1).max(64),
+          workspace_id: z.string().min(1).max(512).optional(),
           mode: z.enum(["default", "accept-edits", "plan"]).default("accept-edits"),
           context: z.string().max(512_000).optional(),
           timeout_seconds: z.number().int().min(10).max(7200).optional(),
           grant_host_ops: z.enum(["none", "readonly", "verify", "readwrite"]).default("none"),
-          caller_workspace_id: z.string().max(64).optional(),
+          caller_workspace_id: z.string().max(512).optional(),
           attachments: z
             .array(
               z.object({
@@ -977,7 +983,7 @@ export class MeshServer {
     args: {
       request_id: string;
       task: string;
-      workspace_id: string;
+      workspace_id?: string;
       mode: OfficialAcpMode;
       context?: string;
       timeout_seconds?: number;
@@ -1010,10 +1016,24 @@ export class MeshServer {
       };
     }
 
-    // Validate workspace exists on this receiving node
+    // Resolve receiving node workspace (optional workspace_id falls back to first configured workspace or scratch dir)
+    let resolvedWorkspaceId: string;
     let workspaceRoot: string;
     try {
-      workspaceRoot = this.guard.getWorkspace(args.workspace_id).canonicalRoot;
+      if (args.workspace_id && args.workspace_id.trim().length > 0) {
+        resolvedWorkspaceId = args.workspace_id.trim();
+        workspaceRoot = this.guard.getWorkspace(resolvedWorkspaceId).canonicalRoot;
+      } else {
+        const firstConfigured = this.guard.listWorkspaces()[0];
+        if (firstConfigured) {
+          resolvedWorkspaceId = firstConfigured.id;
+          workspaceRoot = this.guard.getWorkspace(resolvedWorkspaceId).canonicalRoot;
+        } else {
+          fs.mkdirSync(this.scratchWorkspaceDir, { recursive: true });
+          resolvedWorkspaceId = "_scratch";
+          workspaceRoot = fs.realpathSync.native(this.scratchWorkspaceDir);
+        }
+      }
     } catch (err: unknown) {
       return {
         error: "invalid_workspace",
@@ -1029,7 +1049,7 @@ export class MeshServer {
         args.request_id,
         {
           task: args.task,
-          workspace_id: args.workspace_id,
+          workspace_id: resolvedWorkspaceId,
           mode: args.mode,
           context: args.context ?? "",
         },
@@ -1065,7 +1085,7 @@ export class MeshServer {
       requestId: args.request_id,
       callerNodeId,
       nodeId: this.config.nodeId,
-      workspaceId: args.workspace_id,
+      workspaceId: resolvedWorkspaceId,
       mode: args.mode,
       status: "accepted",
       summary: "Task accepted; starting official agy ACP session.",
@@ -1142,7 +1162,11 @@ export class MeshServer {
       let summary = outcome.summary;
       // Truncate overly large inline summary (>64 KiB) to artifact
       if (Buffer.byteLength(summary, "utf8") > LIMITS.INLINE_TEXT_MAX_BYTES) {
-        const inboxDir = this.guard.ensureInboxDir(args.workspace_id, taskId);
+        const inboxDir =
+          resolvedWorkspaceId === "_scratch"
+            ? path.join(workspaceRoot, ".agy-mesh", "inbox", taskId.replace(/[^a-zA-Z0-9._-]/g, "_"))
+            : this.guard.ensureInboxDir(resolvedWorkspaceId, taskId);
+        fs.mkdirSync(inboxDir, { recursive: true });
         const fullTextPath = path.join(inboxDir, "result.txt");
         fs.writeFileSync(fullTextPath, summary, "utf8");
         const art = this.taskStore.registerArtifact(taskId, fullTextPath, "result.txt", "text/plain");
