@@ -302,13 +302,18 @@ export class MeshServer {
       this.uiHttpServer = http.createServer((req, res) => {
         void this.handleLocalUiHttp(req, res);
       });
-      await new Promise<void>((resolve, reject) => {
-        this.uiHttpServer!.once("error", reject);
-        this.uiHttpServer!.listen(uiPort, "127.0.0.1", () => {
-          this.uiHttpServer!.off("error", reject);
-          resolve();
+      try {
+        await new Promise<void>((resolve, reject) => {
+          this.uiHttpServer!.once("error", reject);
+          this.uiHttpServer!.listen(uiPort, "127.0.0.1", () => {
+            this.uiHttpServer!.off("error", reject);
+            resolve();
+          });
         });
-      });
+      } catch (err: unknown) {
+        await this.stop();
+        throw err;
+      }
     }
 
     return this.getAddress();

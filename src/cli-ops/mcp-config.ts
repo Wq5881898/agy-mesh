@@ -25,9 +25,11 @@ export function upsertPeerInAgyMcpConfig(params: {
 
   if (fs.existsSync(params.mcpConfigPath)) {
     const raw = fs.readFileSync(params.mcpConfigPath, "utf8");
-    existing = JSON.parse(raw) as AgyMcpConfigFile;
     backupPath = `${params.mcpConfigPath}.bak`;
     fs.copyFileSync(params.mcpConfigPath, backupPath);
+    if (raw.trim().length > 0) {
+      existing = JSON.parse(raw) as AgyMcpConfigFile;
+    }
   }
 
   const servers =
@@ -61,7 +63,11 @@ export function removePeerFromAgyMcpConfig(params: {
   if (!fs.existsSync(params.mcpConfigPath)) {
     return false;
   }
-  const existing = JSON.parse(fs.readFileSync(params.mcpConfigPath, "utf8")) as AgyMcpConfigFile;
+  const raw = fs.readFileSync(params.mcpConfigPath, "utf8");
+  if (raw.trim().length === 0) {
+    return false;
+  }
+  const existing = JSON.parse(raw) as AgyMcpConfigFile;
   const entryName = `peer-${params.peerNodeId}`;
   if (!existing.mcpServers || !(entryName in existing.mcpServers)) {
     return false;

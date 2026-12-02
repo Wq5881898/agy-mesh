@@ -261,14 +261,15 @@ describe("Stage 2: MeshServer Streamable HTTP, PIN Pairing, MCP Tools & UI", () 
     assert.ok(mcpJson.mcpServers["peer-node-b"]);
     assert.ok(fs.existsSync(`${mcpConfigA}.bak`));
 
-    // Verify helper removePeerFromAgyMcpConfig works cleanly on a copy
-    const tempMcpCopy = path.join(tmpBase, "mcp_copy.json");
+    // Verify helper handles 0-byte empty mcp_config.json cleanly + removePeer works
+    const emptyMcpFile = path.join(tmpBase, "mcp_empty.json");
+    fs.writeFileSync(emptyMcpFile, "", "utf8");
     upsertPeerInAgyMcpConfig({
-      mcpConfigPath: tempMcpCopy,
+      mcpConfigPath: emptyMcpFile,
       peerNodeId: "node-b",
       cliScriptPath: path.resolve("dist/src/cli.js"),
     });
-    assert.equal(removePeerFromAgyMcpConfig({ mcpConfigPath: tempMcpCopy, peerNodeId: "node-b" }), true);
+    assert.equal(removePeerFromAgyMcpConfig({ mcpConfigPath: emptyMcpFile, peerNodeId: "node-b" }), true);
 
     // 4. Connect real MCP Streamable HTTP Client from node-a -> node-b
     const cfgA = loadNodeConfig(path.join(cfgDirA, "config.json"));
