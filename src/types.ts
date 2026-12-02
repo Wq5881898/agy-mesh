@@ -1,0 +1,138 @@
+export type NodeOs = "windows" | "linux" | "darwin" | "other";
+
+export type WorkspaceAccess = "readonly" | "verify" | "readwrite";
+
+export type OfficialAcpMode = "default" | "accept-edits" | "plan";
+
+export const OFFICIAL_ACP_MODES: readonly OfficialAcpMode[] = [
+  "default",
+  "accept-edits",
+  "plan",
+] as const;
+
+export type TaskStatus =
+  | "accepted"
+  | "running"
+  | "completed"
+  | "failed"
+  | "needs_approval"
+  | "cancelling"
+  | "cancelled"
+  | "timed_out"
+  | "unknown";
+
+export type ErrorCategory =
+  | "quota_exhausted"
+  | "auth_expired"
+  | "needs_verification"
+  | "account_suspended"
+  | "loop_detected"
+  | "busy"
+  | "timeout"
+  | "permission_denied"
+  | "network_error"
+  | "unknown_error";
+
+export interface WorkspaceDefinition {
+  id: string;
+  path: string;
+  access: WorkspaceAccess;
+  description?: string;
+}
+
+export interface PeerDefinition {
+  nodeId: string;
+  url: string;
+  token: string;
+  os?: NodeOs;
+  capabilities?: string[];
+  addedAt: string;
+}
+
+export interface InboundClientCredential {
+  callerNodeId: string;
+  tokenHash: string;
+  issuedAt: string;
+  revoked?: boolean;
+}
+
+export interface NodeConfig {
+  version: 2;
+  nodeId: string;
+  displayName?: string;
+  bindHost: string;
+  port: number;
+  uiPort?: number;
+  agyPath: string;
+  capabilities: string[];
+  maxTaskSlots: number;
+  maxDelegationDepth: number;
+  defaultTaskTimeoutSeconds: number;
+  watchdogIdleSeconds: number;
+  workspaces: WorkspaceDefinition[];
+  peers: PeerDefinition[];
+  inboundClients: InboundClientCredential[];
+}
+
+export interface CallChainContext {
+  rootTaskId: string;
+  parentTaskId?: string;
+  ancestors: string[];
+  deadlineEpochMs: number;
+  maxDepth: number;
+}
+
+export interface AuditEntry {
+  timestamp: string;
+  callerNodeId: string;
+  tool: string;
+  workspaceId?: string;
+  targetPath?: string;
+  commandSummary?: string;
+  status: "ok" | "denied" | "error";
+  durationMs: number;
+  bytesOut?: number;
+  error?: string;
+}
+
+export const LIMITS = {
+  /** Soft target for single HTTP MCP request payload (8 MiB). */
+  MAX_REQUEST_SOFT_BYTES: 8 * 1024 * 1024,
+  /** Hard cap for single HTTP MCP request payload (16 MiB). */
+  MAX_REQUEST_HARD_BYTES: 16 * 1024 * 1024,
+  /** Head/tail truncation budget for host_run_command inline output (12 KiB each). */
+  COMMAND_INLINE_EDGE_BYTES: 12 * 1024,
+  /** Default max width for host_screenshot compressed output (prevents multi-turn stall). */
+  SCREENSHOT_DEFAULT_MAX_WIDTH: 1280,
+  /** Default JPEG quality for compressed screenshots. */
+  SCREENSHOT_DEFAULT_QUALITY: 78,
+  /** Default inline text budget for task_get responses (64 KiB). */
+  INLINE_TEXT_MAX_BYTES: 64 * 1024,
+  /** Default artifact chunk size (256 KiB). */
+  ARTIFACT_CHUNK_BYTES: 256 * 1024,
+  /** Default task_get long-poll wait (seconds). */
+  TASK_GET_DEFAULT_WAIT_SECONDS: 60,
+  /** Maximum task_get long-poll wait (seconds, safely under 180s MCP timeout). */
+  TASK_GET_MAX_WAIT_SECONDS: 120,
+  /** Recommended peer MCP timeoutSeconds. */
+  PEER_MCP_TIMEOUT_SECONDS: 150,
+  /** Default ACP stream idle watchdog timeout (seconds). */
+  DEFAULT_WATCHDOG_IDLE_SECONDS: 300,
+  /** Default max file read size for host_read (512 KiB). */
+  HOST_READ_MAX_BYTES: 512 * 1024,
+  /** Default max entries returned by host_list. */
+  HOST_LIST_DEFAULT_MAX_ENTRIES: 300,
+} as const;
+
+export function detectNodeOs(): NodeOs {
+  switch (process.platform) {
+    case "win32":
+      return "windows";
+    case "linux":
+      return "linux";
+    case "darwin":
+      return "darwin";
+    default:
+      return "other";
+  }
+}

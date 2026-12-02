@@ -1,0 +1,19 @@
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+
+# Local runtime state & private secrets (NEVER commit)
+.agy-mesh/
+*.local.json
+config.json
+tokens.json
+*.bak
+*.log
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
