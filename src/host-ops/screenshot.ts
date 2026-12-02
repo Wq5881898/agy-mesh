@@ -2,10 +2,12 @@ import { execFile } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { LIMITS } from "../types.js";
 
 const execFileAsync = promisify(execFile);
+const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 
 export interface ScreenshotRegion {
   x: number;
@@ -24,6 +26,7 @@ export interface ScreenshotOptions {
 
 export interface ScreenshotResult {
   available: boolean;
+  backend?: string;
   reason?: string;
   filePath?: string;
   rawFilePath?: string;
@@ -36,13 +39,50 @@ export interface ScreenshotResult {
   isLikelyBlackScreen?: boolean;
 }
 
+async function commandExists(cmd: string): Promise<boolean> {
+  const locator = process.platform === "win32" ? "where.exe" : "which";
+  try {
+    await execFileAsync(locator, [cmd], { timeout: 3000, windowsHide: true });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function hasPythonPillow(): Promise<string | null> {
+  const candidates = process.platform === "win32" ? ["python", "py"] : ["python3", "python"];
+  for (const bin of candidates) {
+    try {
+      await execFileAsync(bin, ["-c", "from PIL import ImageGrab"], {
+        timeout: 4000,
+        windowsHide: true,
+      });
+      return bin;
+    } catch {
+      // try next
+    }
+  }
+  return null;
+}
+
 export async function checkScreenshotCapability(): Promise<{
   available: boolean;
   backend: string;
   reason?: string;
 }> {
   if (process.platform === "win32") {
-    return { available: true, backend: "windows-dotnet-drawing" };
+    if (await commandExists("ffmpeg")) {
+      return { available: true, backend: "ffmpeg-gdigrab" };
+    }
+    const pyBin = await hasPythonPillow();
+    if (pyBin) {
+      return { available: true, backend: `python-pillow (${pyBin})` };
+    }
+    return {
+      available: true,
+      backend: "windows-powershell-fallback",
+      reason: "Neither ffmpeg nor Python Pillow found; falling back to PowerShell (may be blocked by Defender AMSI).",
+    };
   }
 
   if (process.platform === "linux") {
@@ -55,11 +95,8 @@ export async function checkScreenshotCapability(): Promise<{
       };
     }
     for (const tool of ["grim", "scrot", "import"]) {
-      try {
-        await execFileAsync("which", [tool], { timeout: 3000 });
+      if (await commandExists(tool)) {
         return { available: true, backend: tool };
-      } catch {
-        // continue
       }
     }
     return {
@@ -117,6 +154,7 @@ export async function captureScreenshot(options: ScreenshotOptions): Promise<Scr
     const stat = fs.statSync(rawPath);
     return {
       available: true,
+      backend: "screencapture",
       filePath: rawPath,
       rawFilePath: rawPath,
       mimeType: "image/png",
@@ -127,6 +165,158 @@ export async function captureScreenshot(options: ScreenshotOptions): Promise<Scr
   return { available: false, reason: "Unsupported platform" };
 }
 
+function findWindowsCaptureScript(): string {
+  const candidates = [
+    path.resolve(MODULE_DIR, "..", "..", "..", "scripts", "capture-screen.ps1"),
+    path.resolve(MODULE_DIR, "..", "..", "scripts", "capture-screen.ps1"),
+  ];
+  for (const c of candidates) {
+    if (fs.existsSync(c)) {
+      return c;
+    }
+  }
+  throw new Error(`Windows capture script not found. Searched: ${candidates.join(", ")}`);
+}
+
+async function captureWindowsWithFfmpeg(params: {
+  rawPath: string;
+  outPath: string;
+  maxWidth: number;
+  quality: number;
+  fullRes: boolean;
+  region?: ScreenshotRegion;
+}): Promise<ScreenshotResult> {
+  const grabArgs = ["-y", "-loglevel", "error", "-f", "gdigrab"];
+  if (params.region) {
+    grabArgs.push(
+      "-offset_x",
+      String(Math.round(params.region.x)),
+      "-offset_y",
+      String(Math.round(params.region.y)),
+      "-video_size",
+      `${Math.round(params.region.width)}x${Math.round(params.region.height)}`,
+    );
+  }
+  grabArgs.push("-i", "desktop", "-frames:v", "1");
+
+  if (params.fullRes) {
+    await execFileAsync("ffmpeg", [...grabArgs, params.rawPath], {
+      timeout: 15_000,
+      windowsHide: true,
+    });
+  } else {
+    // Capture raw PNG + compressed scaled JPEG in two fast steps (avoids filter split issues)
+    await execFileAsync("ffmpeg", [...grabArgs, params.rawPath], {
+      timeout: 15_000,
+      windowsHide: true,
+    });
+    const maxW = Math.max(160, Math.round(params.maxWidth));
+    // Map JPEG quality 30..100 -> ffmpeg q:v 12..2
+    const qv = Math.max(2, Math.min(12, Math.round(14 - (params.quality / 100) * 12)));
+    await execFileAsync(
+      "ffmpeg",
+      [
+        "-y",
+        "-loglevel",
+        "error",
+        "-i",
+        params.rawPath,
+        "-vf",
+        `scale='min(${maxW},iw)':-2`,
+        "-q:v",
+        String(qv),
+        params.outPath,
+      ],
+      { timeout: 15_000, windowsHide: true },
+    );
+  }
+
+  const stat = fs.statSync(params.outPath);
+  return {
+    available: true,
+    backend: "ffmpeg-gdigrab",
+    filePath: params.outPath,
+    rawFilePath: params.rawPath,
+    mimeType: params.fullRes ? "image/png" : "image/jpeg",
+    bytes: stat.size,
+  };
+}
+
+async function captureWindowsWithPython(
+  pyBin: string,
+  params: {
+    rawPath: string;
+    outPath: string;
+    maxWidth: number;
+    quality: number;
+    fullRes: boolean;
+    region?: ScreenshotRegion;
+  },
+): Promise<ScreenshotResult> {
+  const pyCode = [
+    "import json, sys",
+    "from PIL import ImageGrab",
+    "raw_path, out_path, max_w, qual, full_res, rx, ry, rw, rh = sys.argv[1:10]",
+    "max_w, qual, rx, ry, rw, rh = int(max_w), int(qual), int(rx), int(ry), int(rw), int(rh)",
+    "bbox = (rx, ry, rx + rw, ry + rh) if rw > 0 and rh > 0 else None",
+    "img = ImageGrab.grab(bbox=bbox, all_screens=True)",
+    "ow, oh = img.size",
+    "img.save(raw_path, format='PNG')",
+    "non_black = 0",
+    "for ix in range(1, 6):",
+    "  for iy in range(1, 6):",
+    "    px = img.getpixel((int(ow * ix / 6), int(oh * iy / 6)))",
+    "    if any(c > 2 for c in px[:3]): non_black += 1",
+    "w, h = ow, oh",
+    "if full_res != '1':",
+    "  if ow > max_w:",
+    "    w = max_w; h = round(oh * max_w / ow)",
+    "    img = img.resize((w, h))",
+    "  img.convert('RGB').save(out_path, format='JPEG', quality=qual)",
+    "print(json.dumps({'originalWidth': ow, 'originalHeight': oh, 'width': w, 'height': h, 'nonBlackSamples': non_black}))",
+  ].join("\n");
+
+  const { stdout } = await execFileAsync(
+    pyBin,
+    [
+      "-c",
+      pyCode,
+      params.rawPath,
+      params.outPath,
+      String(Math.max(160, Math.round(params.maxWidth))),
+      String(Math.min(100, Math.max(30, Math.round(params.quality)))),
+      params.fullRes ? "1" : "0",
+      String(params.region ? Math.round(params.region.x) : -1),
+      String(params.region ? Math.round(params.region.y) : -1),
+      String(params.region ? Math.round(params.region.width) : 0),
+      String(params.region ? Math.round(params.region.height) : 0),
+    ],
+    { timeout: 20_000, windowsHide: true },
+  );
+
+  const parsed = JSON.parse(stdout.trim()) as {
+    originalWidth: number;
+    originalHeight: number;
+    width: number;
+    height: number;
+    nonBlackSamples: number;
+  };
+  const stat = fs.statSync(params.outPath);
+  return {
+    available: true,
+    backend: `python-pillow (${pyBin})`,
+    filePath: params.outPath,
+    rawFilePath: params.rawPath,
+    mimeType: params.fullRes ? "image/png" : "image/jpeg",
+    width: parsed.width,
+    height: parsed.height,
+    originalWidth: parsed.originalWidth,
+    originalHeight: parsed.originalHeight,
+    bytes: stat.size,
+    isLikelyBlackScreen: parsed.nonBlackSamples === 0,
+  };
+}
+
 async function captureWindowsScreenshot(params: {
   rawPath: string;
   outPath: string;
@@ -135,78 +325,66 @@ async function captureWindowsScreenshot(params: {
   fullRes: boolean;
   region?: ScreenshotRegion;
 }): Promise<ScreenshotResult> {
-  const regionCode = params.region
-    ? `$x=${Math.round(params.region.x)}; $y=${Math.round(params.region.y)}; $w=${Math.round(params.region.width)}; $h=${Math.round(params.region.height)};`
-    : `$bounds = [System.Windows.Forms.SystemInformation]::VirtualScreen; $x=$bounds.X; $y=$bounds.Y; $w=$bounds.Width; $h=$bounds.Height;`;
+  const errors: string[] = [];
 
-  const psScript = `
-$ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName System.Windows.Forms
-Add-Type -AssemblyName System.Drawing
-Add-Type -TypeDefinition 'using System.Runtime.InteropServices; public class DpiHelper { [DllImport("user32.dll")] public static extern bool SetProcessDPIAware(); }'
-[DpiHelper]::SetProcessDPIAware() | Out-Null
-
-${regionCode}
-if ($w -le 0 -or $h -le 0) { throw "Invalid capture dimensions: \${w}x\${h}" }
-
-$bmp = New-Object System.Drawing.Bitmap($w, $h)
-$g = [System.Drawing.Graphics]::FromImage($bmp)
-$g.CopyFromScreen($x, $y, 0, 0, $bmp.Size)
-$g.Dispose()
-
-# Sample a 5x5 grid to detect all-black Session-0 / headless captures
-$nonBlack = 0
-for ($ix = 1; $ix -le 5; $ix++) {
-  for ($iy = 1; $iy -le 5; $iy++) {
-    $px = $bmp.GetPixel([int]($w * $ix / 6), [int]($h * $iy / 6))
-    if ($px.R -gt 2 -or $px.G -gt 2 -or $px.B -gt 2) { $nonBlack++ }
+  // 1. Prefer ffmpeg gdigrab (native binary, zero PowerShell AMSI false positives)
+  if (await commandExists("ffmpeg")) {
+    try {
+      return await captureWindowsWithFfmpeg(params);
+    } catch (err: unknown) {
+      errors.push(`ffmpeg: ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
-}
 
-$rawPath = '${escapePsSingle(params.rawPath)}'
-$bmp.Save($rawPath, [System.Drawing.Imaging.ImageFormat]::Png)
-
-$outW = $w
-$outH = $h
-$outPath = '${escapePsSingle(params.outPath)}'
-$fullRes = $${params.fullRes ? "true" : "false"}
-
-if (-not $fullRes) {
-  $maxW = ${Math.max(160, Math.round(params.maxWidth))}
-  if ($w -gt $maxW) {
-    $outW = $maxW
-    $outH = [int][Math]::Round($h * ($maxW / [double]$w))
+  // 2. Fallback to Python + Pillow (zero PowerShell AMSI false positives)
+  const pyBin = await hasPythonPillow();
+  if (pyBin) {
+    try {
+      return await captureWindowsWithPython(pyBin, params);
+    } catch (err: unknown) {
+      errors.push(`python-pillow: ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
-  $scaled = New-Object System.Drawing.Bitmap($outW, $outH)
-  $sg = [System.Drawing.Graphics]::FromImage($scaled)
-  $sg.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
-  $sg.DrawImage($bmp, 0, 0, $outW, $outH)
-  $sg.Dispose()
 
-  $codec = [System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object { $_.MimeType -eq 'image/jpeg' } | Select-Object -First 1
-  $encParams = New-Object System.Drawing.Imaging.EncoderParameters(1)
-  $encParams.Param[0] = New-Object System.Drawing.Imaging.EncoderParameter([System.Drawing.Imaging.Encoder]::Quality, [long]${Math.min(100, Math.max(30, Math.round(params.quality)))})
-  $scaled.Save($outPath, $codec, $encParams)
-  $scaled.Dispose()
-}
-
-$bmp.Dispose()
-@{
-  originalWidth = $w
-  originalHeight = $h
-  width = $outW
-  height = $outH
-  nonBlackSamples = $nonBlack
-} | ConvertTo-Json -Compress
-`;
-
-  const encoded = Buffer.from(psScript, "utf16le").toString("base64");
+  // 3. Last resort: static PowerShell script (may be blocked by Windows Defender AMSI)
   try {
-    const { stdout } = await execFileAsync(
-      "powershell.exe",
-      ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
-      { timeout: 20_000, windowsHide: true },
-    );
+    const scriptPath = findWindowsCaptureScript();
+    const psArgs = [
+      "-NoProfile",
+      "-NonInteractive",
+      "-ExecutionPolicy",
+      "Bypass",
+      "-File",
+      scriptPath,
+      "-RawPath",
+      params.rawPath,
+      "-OutPath",
+      params.outPath,
+      "-MaxWidth",
+      String(Math.max(160, Math.round(params.maxWidth))),
+      "-Quality",
+      String(Math.min(100, Math.max(30, Math.round(params.quality)))),
+    ];
+    if (params.fullRes) {
+      psArgs.push("-FullRes");
+    }
+    if (params.region) {
+      psArgs.push(
+        "-RegionX",
+        String(Math.round(params.region.x)),
+        "-RegionY",
+        String(Math.round(params.region.y)),
+        "-RegionW",
+        String(Math.round(params.region.width)),
+        "-RegionH",
+        String(Math.round(params.region.height)),
+      );
+    }
+
+    const { stdout } = await execFileAsync("powershell.exe", psArgs, {
+      timeout: 20_000,
+      windowsHide: true,
+    });
 
     const parsed = JSON.parse(stdout.trim()) as {
       originalWidth: number;
@@ -219,6 +397,7 @@ $bmp.Dispose()
 
     return {
       available: true,
+      backend: "windows-powershell-fallback",
       filePath: params.outPath,
       rawFilePath: params.rawPath,
       mimeType: params.fullRes ? "image/png" : "image/jpeg",
@@ -230,11 +409,13 @@ $bmp.Dispose()
       isLikelyBlackScreen: parsed.nonBlackSamples === 0,
     };
   } catch (err: unknown) {
-    return {
-      available: false,
-      reason: `Windows screenshot failed: ${err instanceof Error ? err.message : String(err)}`,
-    };
+    errors.push(`powershell: ${err instanceof Error ? err.message : String(err)}`);
   }
+
+  return {
+    available: false,
+    reason: `All Windows screenshot backends failed. Install ffmpeg (winget install Gyan.FFmpeg) or Python Pillow (pip install pillow). Details: ${errors.join(" | ")}`,
+  };
 }
 
 async function captureLinuxScreenshot(
@@ -254,6 +435,7 @@ async function captureLinuxScreenshot(
     const stat = fs.statSync(rawPath);
     return {
       available: true,
+      backend,
       filePath: rawPath,
       rawFilePath: rawPath,
       mimeType: "image/png",
@@ -265,8 +447,4 @@ async function captureLinuxScreenshot(
       reason: `Linux screenshot (${backend}) failed: ${err instanceof Error ? err.message : String(err)}`,
     };
   }
-}
-
-function escapePsSingle(value: string): string {
-  return value.replace(/'/g, "''");
 }
