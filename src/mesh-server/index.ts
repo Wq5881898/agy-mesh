@@ -1,11 +1,35 @@
 import crypto from "node:crypto";
-import { verifyNodeTokenHash } from "../config/store.js";
-import type {
-  CallChainContext,
-  InboundClientCredential,
-  NodeConfig,
-  TaskStatus,
+import fs from "node:fs";
+import http, { type IncomingMessage, type ServerResponse } from "node:http";
+import path from "node:path";
+import type * as acp from "@agentclientprotocol/sdk";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { z } from "zod";
+import { AcpRunner, type ActiveAcpTaskHandle } from "../acp-runner/index.js";
+import { getAgyMeshPaths } from "../config/paths.js";
+import {
+  generateNodeToken,
+  hashNodeToken,
+  saveNodeConfig,
+  verifyNodeTokenHash,
+} from "../config/store.js";
+import { HostOps } from "../host-ops/index.js";
+import { formatPeerChainArgs } from "../peer-client/index.js";
+import {
+  LIMITS,
+  detectNodeOs,
+  type CallChainContext,
+  type InboundClientCredential,
+  type NodeConfig,
+  type OfficialAcpMode,
+  type TaskStatus,
 } from "../types.js";
+import { WorkspaceGuard } from "../workspace-guard/index.js";
+import { isTerminalTaskStatus, TaskStore } from "./task-store.js";
+import { renderLocalUiHtml } from "./ui-html.js";
+
+const APP_VERSION = "0.2.0";
 
 export class MeshProtocolError extends Error {
   readonly code:
@@ -14,6 +38,8 @@ export class MeshProtocolError extends Error {
     | "MAX_DEPTH_EXCEEDED"
     | "DEADLINE_EXPIRED"
     | "IDEMPOTENCY_CONFLICT"
+    | "PAYLOAD_TOO_LARGE"
+    | "BUSY"
     | "NOT_IMPLEMENTED";
 
   constructor(code: MeshProtocolError["code"], message: string) {
@@ -161,17 +187,1036 @@ export class IdempotencyStore {
   }
 }
 
+export interface PairingWindow {
+  code: string;
+  expiresAtMs: number;
+}
+
+export interface MeshServerOptions {
+  configFile?: string;
+  stateDir?: string;
+  cliScriptPath?: string;
+  enableUi?: boolean;
+  /** Optional test hook: route delegated tasks to an in-process ACP AgentApp. */
+  inProcessAgentFactory?: () => acp.AgentApp;
+}
+
 export class MeshServer {
   readonly config: NodeConfig;
+  readonly guard: WorkspaceGuard;
+  readonly hostOps: HostOps;
+  readonly taskStore: TaskStore;
+  readonly acpRunner: AcpRunner;
+  readonly loopGuard: LoopGuard;
+  readonly idempotency = new IdempotencyStore();
 
-  constructor(config: NodeConfig) {
+  private readonly configFile?: string;
+  private readonly screenshotsDir: string;
+  private readonly cliScriptPath: string;
+  private readonly enableUi: boolean;
+  private readonly inProcessAgentFactory?: () => acp.AgentApp;
+  private readonly activeHandles = new Map<string, ActiveAcpTaskHandle>();
+  private readonly startedAtMs = Date.now();
+
+  private meshHttpServer: http.Server | null = null;
+  private uiHttpServer: http.Server | null = null;
+  private pairingWindow: PairingWindow | null = null;
+
+  constructor(config: NodeConfig, options: MeshServerOptions = {}) {
     this.config = config;
+    this.configFile = options.configFile;
+    this.enableUi = options.enableUi ?? true;
+    this.inProcessAgentFactory = options.inProcessAgentFactory;
+
+    const paths = getAgyMeshPaths({ stateDir: options.stateDir });
+    this.screenshotsDir = paths.screenshotsDir;
+    this.cliScriptPath =
+      options.cliScriptPath ?? path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([a-zA-Z]:)/, "$1")), "..", "cli.js");
+
+    this.guard = new WorkspaceGuard(config.workspaces);
+    this.taskStore = new TaskStore(paths.tasksDir);
+    this.hostOps = new HostOps({
+      guard: this.guard,
+      commandLogsDir: paths.commandLogsDir,
+      screenshotsDir: paths.screenshotsDir,
+      onAudit: (entry) => this.taskStore.recordAudit(entry),
+    });
+    this.acpRunner = new AcpRunner({
+      agyPath: config.agyPath,
+      defaultIdleSeconds: config.watchdogIdleSeconds,
+      clientVersion: APP_VERSION,
+    });
+    this.loopGuard = new LoopGuard(config.nodeId, config.maxDelegationDepth);
   }
 
-  async start(): Promise<void> {
-    throw new MeshProtocolError(
-      "NOT_IMPLEMENTED",
-      "MeshServer Streamable HTTP MCP + /health + /status + /ui is scheduled for Stage 2.",
-    );
+  openPairingWindow(ttlSeconds = 60): PairingWindow {
+    const code = String(crypto.randomInt(100_000, 1_000_000));
+    this.pairingWindow = {
+      code,
+      expiresAtMs: Date.now() + ttlSeconds * 1000,
+    };
+    return this.pairingWindow;
   }
+
+  getAddress(): { host: string; port: number; uiUrl?: string } {
+    const addr = this.meshHttpServer?.address();
+    const port = addr && typeof addr === "object" ? addr.port : this.config.port;
+    const uiAddr = this.uiHttpServer?.address();
+    const uiPort =
+      uiAddr && typeof uiAddr === "object"
+        ? uiAddr.port
+        : this.config.bindHost === "127.0.0.1"
+          ? port
+          : undefined;
+    return {
+      host: this.config.bindHost,
+      port,
+      uiUrl: uiPort ? `http://127.0.0.1:${uiPort}/ui` : undefined,
+    };
+  }
+
+  async start(): Promise<{ host: string; port: number; uiUrl?: string }> {
+    this.meshHttpServer = http.createServer((req, res) => {
+      void this.handleMeshHttp(req, res);
+    });
+
+    await new Promise<void>((resolve, reject) => {
+      this.meshHttpServer!.once("error", reject);
+      this.meshHttpServer!.listen(this.config.port, this.config.bindHost, () => {
+        this.meshHttpServer!.off("error", reject);
+        resolve();
+      });
+    });
+
+    const isLoopback = this.config.bindHost === "127.0.0.1" || this.config.bindHost === "localhost";
+    if (this.enableUi && !isLoopback) {
+      const uiPort = this.config.uiPort ?? this.config.port + 1;
+      this.uiHttpServer = http.createServer((req, res) => {
+        void this.handleLocalUiHttp(req, res);
+      });
+      await new Promise<void>((resolve, reject) => {
+        this.uiHttpServer!.once("error", reject);
+        this.uiHttpServer!.listen(uiPort, "127.0.0.1", () => {
+          this.uiHttpServer!.off("error", reject);
+          resolve();
+        });
+      });
+    }
+
+    return this.getAddress();
+  }
+
+  async stop(): Promise<void> {
+    for (const handle of this.activeHandles.values()) {
+      await handle.cancel("Server shutting down");
+    }
+    this.activeHandles.clear();
+
+    const closeServer = (srv: http.Server | null): Promise<void> =>
+      new Promise((resolve) => {
+        if (!srv) {
+          resolve();
+          return;
+        }
+        srv.close(() => resolve());
+      });
+
+    await Promise.all([closeServer(this.meshHttpServer), closeServer(this.uiHttpServer)]);
+    this.meshHttpServer = null;
+    this.uiHttpServer = null;
+  }
+
+  private async handleMeshHttp(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
+
+    // 1. Public unauthenticated /health for Tailscale discovery (never leaks secrets or tasks)
+    if (req.method === "GET" && url.pathname === "/health") {
+      sendJson(res, 200, {
+        app: "agy-mesh",
+        version: APP_VERSION,
+        nodeId: this.config.nodeId,
+        os: detectNodeOs(),
+        capabilities: this.config.capabilities,
+        pairingOpen: Boolean(this.pairingWindow && this.pairingWindow.expiresAtMs > Date.now()),
+      });
+      return;
+    }
+
+    // 2. Temporary 6-digit PIN pairing exchange (only active during explicit `pair --accept`)
+    if (req.method === "POST" && url.pathname === "/pair/exchange") {
+      await this.handlePairExchange(req, res);
+      return;
+    }
+
+    // 3. Local UI routes if bound directly on 127.0.0.1 (dev/test mode)
+    const isLoopback = this.config.bindHost === "127.0.0.1" || this.config.bindHost === "localhost";
+    if (isLoopback && (url.pathname === "/ui" || url.pathname.startsWith("/api/"))) {
+      await this.handleLocalUiHttp(req, res);
+      return;
+    }
+
+    // 4. All other endpoints require valid Bearer node access token
+    let callerNodeId: string;
+    try {
+      callerNodeId = authenticateBearerHeader(req.headers.authorization, this.config.inboundClients);
+    } catch (err: unknown) {
+      sendJson(res, 401, {
+        error: "unauthorized",
+        message: err instanceof Error ? err.message : "Unauthorized",
+      });
+      return;
+    }
+
+    // 5. Authenticated /status endpoint for `agy-mesh status` and `agy-mesh top`
+    if (req.method === "GET" && url.pathname === "/status") {
+      sendJson(res, 200, this.buildLocalStatusPayload());
+      return;
+    }
+
+    // 6. Streamable HTTP MCP endpoint (/mcp)
+    if (url.pathname === "/mcp") {
+      await this.handleMcpRequest(req, res, callerNodeId);
+      return;
+    }
+
+    sendJson(res, 404, { error: "not_found" });
+  }
+
+  private async handlePairExchange(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    if (!this.pairingWindow || this.pairingWindow.expiresAtMs <= Date.now()) {
+      this.pairingWindow = null;
+      sendJson(res, 403, { error: "pairing_closed", message: "No active pairing window on this node." });
+      return;
+    }
+
+    try {
+      const body = (await readJsonBody(req, 64 * 1024)) as {
+        code?: string;
+        callerNodeId?: string;
+        callerUrl?: string;
+        callerOs?: NodeConfig["peers"][number]["os"];
+        callerCapabilities?: string[];
+        tokenForCaller?: string;
+      };
+
+      if (!body.code || body.code.trim() !== this.pairingWindow.code) {
+        sendJson(res, 403, { error: "invalid_code", message: "Invalid pairing code." });
+        return;
+      }
+      if (!body.callerNodeId || !body.callerUrl || !body.tokenForCaller) {
+        sendJson(res, 400, { error: "invalid_request", message: "Missing callerNodeId, callerUrl, or tokenForCaller." });
+        return;
+      }
+
+      // Close single-use pairing window immediately on success
+      this.pairingWindow = null;
+
+      // Issue an independent access token for this caller
+      const issuedToken = generateNodeToken();
+      const nowIso = new Date().toISOString();
+
+      this.config.inboundClients = this.config.inboundClients.filter(
+        (c) => c.callerNodeId !== body.callerNodeId,
+      );
+      this.config.inboundClients.push({
+        callerNodeId: body.callerNodeId,
+        tokenHash: hashNodeToken(issuedToken),
+        issuedAt: nowIso,
+      });
+
+      this.config.peers = this.config.peers.filter((p) => p.nodeId !== body.callerNodeId);
+      this.config.peers.push({
+        nodeId: body.callerNodeId,
+        url: body.callerUrl,
+        token: body.tokenForCaller,
+        os: body.callerOs,
+        capabilities: body.callerCapabilities,
+        addedAt: nowIso,
+      });
+
+      if (this.configFile) {
+        saveNodeConfig(this.configFile, this.config);
+      }
+
+      const addr = this.getAddress();
+      sendJson(res, 200, {
+        nodeId: this.config.nodeId,
+        url: `http://${addr.host}:${addr.port}/mcp`,
+        os: detectNodeOs(),
+        capabilities: this.config.capabilities,
+        tokenForPeer: issuedToken,
+      });
+    } catch (err: unknown) {
+      sendJson(res, 400, {
+        error: "pair_failed",
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  private async handleLocalUiHttp(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const url = new URL(req.url || "/", "http://127.0.0.1");
+
+    if (req.method === "GET" && (url.pathname === "/" || url.pathname === "/ui")) {
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      res.end(renderLocalUiHtml(this.config.nodeId));
+      return;
+    }
+
+    if (req.method === "GET" && url.pathname === "/api/mesh-status") {
+      const payload = await this.buildAggregatedUiStatus();
+      sendJson(res, 200, payload);
+      return;
+    }
+
+    const cancelMatch = url.pathname.match(/^\/api\/tasks\/([^/]+)\/cancel$/);
+    if (req.method === "POST" && cancelMatch && cancelMatch[1]) {
+      const taskId = decodeURIComponent(cancelMatch[1]);
+      const result = await this.cancelTaskById(taskId);
+      sendJson(res, 200, result);
+      return;
+    }
+
+    const shotMatch = url.pathname.match(/^\/api\/screenshots\/([^/]+)$/);
+    if (req.method === "GET" && shotMatch && shotMatch[1]) {
+      const baseName = path.basename(decodeURIComponent(shotMatch[1]));
+      if (baseName.includes("..") || !/\.(jpg|jpeg|png)$/i.test(baseName)) {
+        sendJson(res, 400, { error: "invalid_filename" });
+        return;
+      }
+      const fullPath = path.join(this.screenshotsDir, baseName);
+      if (!fs.existsSync(fullPath)) {
+        sendJson(res, 404, { error: "not_found" });
+        return;
+      }
+      const mime = baseName.toLowerCase().endsWith(".png") ? "image/png" : "image/jpeg";
+      res.writeHead(200, { "Content-Type": mime });
+      fs.createReadStream(fullPath).pipe(res);
+      return;
+    }
+
+    sendJson(res, 404, { error: "not_found" });
+  }
+
+  private buildLocalStatusPayload(): Record<string, unknown> {
+    const active = this.taskStore.getActiveTasks();
+    return {
+      nodeId: this.config.nodeId,
+      version: APP_VERSION,
+      os: detectNodeOs(),
+      bindHost: this.config.bindHost,
+      port: this.getAddress().port,
+      uptimeSeconds: Math.floor((Date.now() - this.startedAtMs) / 1000),
+      capabilities: this.config.capabilities,
+      maxSlots: this.config.maxTaskSlots,
+      activeTasks: active.length,
+      workspaces: this.guard.listWorkspaces().map((w) => ({ id: w.id, access: w.access })),
+      tasks: this.taskStore.listTasks(25),
+      audits: this.taskStore.listAudits(40),
+    };
+  }
+
+  private async buildAggregatedUiStatus(): Promise<Record<string, unknown>> {
+    const local = this.buildLocalStatusPayload();
+    const selfNode = {
+      nodeId: this.config.nodeId,
+      self: true,
+      online: true,
+      os: detectNodeOs(),
+      bindHost: `${this.config.bindHost}:${this.getAddress().port}`,
+      activeTasks: (local.activeTasks as number) ?? 0,
+      maxSlots: this.config.maxTaskSlots,
+      detail: `workspaces: ${this.guard.listWorkspaces().map((w) => w.id).join(", ") || "none"}`,
+    };
+
+    const peerNodes = await Promise.all(
+      this.config.peers.map(async (peer) => {
+        const statusUrl = peer.url.replace(/\/mcp\/?$/, "/status");
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 1500);
+        try {
+          const r = await fetch(statusUrl, {
+            headers: { Authorization: `Bearer ${peer.token}` },
+            signal: ctrl.signal,
+          });
+          if (!r.ok) {
+            return {
+              nodeId: peer.nodeId,
+              self: false,
+              online: false,
+              os: peer.os ?? "unknown",
+              url: peer.url,
+              activeTasks: 0,
+              maxSlots: 1,
+              detail: `HTTP ${r.status}`,
+            };
+          }
+          const body = (await r.json()) as {
+            os?: string;
+            activeTasks?: number;
+            maxSlots?: number;
+            uptimeSeconds?: number;
+          };
+          return {
+            nodeId: peer.nodeId,
+            self: false,
+            online: true,
+            os: body.os ?? peer.os ?? "unknown",
+            url: peer.url,
+            activeTasks: body.activeTasks ?? 0,
+            maxSlots: body.maxSlots ?? 1,
+            detail: `uptime ${body.uptimeSeconds ?? 0}s`,
+          };
+        } catch {
+          return {
+            nodeId: peer.nodeId,
+            self: false,
+            online: false,
+            os: peer.os ?? "unknown",
+            url: peer.url,
+            activeTasks: 0,
+            maxSlots: 1,
+            detail: "unreachable",
+          };
+        } finally {
+          clearTimeout(timer);
+        }
+      }),
+    );
+
+    let screenshots: string[] = [];
+    if (fs.existsSync(this.screenshotsDir)) {
+      screenshots = fs
+        .readdirSync(this.screenshotsDir)
+        .filter((f) => /\.(jpg|jpeg|png)$/i.test(f) && !f.endsWith("_raw.png"))
+        .sort()
+        .reverse()
+        .slice(0, 12);
+    }
+
+    return {
+      nodes: [selfNode, ...peerNodes],
+      tasks: local.tasks,
+      audits: local.audits,
+      screenshots,
+    };
+  }
+
+  private async handleMcpRequest(
+    req: IncomingMessage,
+    res: ServerResponse,
+    callerNodeId: string,
+  ): Promise<void> {
+    let parsedBody: unknown;
+    if (req.method === "POST") {
+      try {
+        parsedBody = await readJsonBody(req, LIMITS.MAX_REQUEST_HARD_BYTES);
+      } catch (err: unknown) {
+        const isTooLarge =
+          err instanceof MeshProtocolError && err.code === "PAYLOAD_TOO_LARGE";
+        sendJson(res, isTooLarge ? 413 : 400, {
+          error: isTooLarge ? "payload_too_large" : "invalid_json",
+          message: err instanceof Error ? err.message : String(err),
+        });
+        return;
+      }
+    }
+
+    const mcpServer = this.createMcpServerForCaller(callerNodeId);
+    const transport = new StreamableHTTPServerTransport({
+      sessionIdGenerator: undefined,
+      enableJsonResponse: true,
+    });
+
+    res.on("close", () => {
+      void transport.close();
+      void mcpServer.close();
+    });
+
+    await mcpServer.connect(transport);
+    await transport.handleRequest(req, res, parsedBody);
+  }
+
+  private createMcpServerForCaller(callerNodeId: string): McpServer {
+    const server = new McpServer({
+      name: `agy-mesh-${this.config.nodeId}`,
+      version: APP_VERSION,
+    });
+
+    // ===================== Group A: Task Delegation Tools (5) =====================
+
+    server.registerTool(
+      "node_info",
+      {
+        description: "Get node metadata, capabilities, workspaces, and slot status (no model/quota calls).",
+      },
+      async () => {
+        const payload = {
+          nodeId: this.config.nodeId,
+          version: APP_VERSION,
+          os: detectNodeOs(),
+          capabilities: this.config.capabilities,
+          maxTaskSlots: this.config.maxTaskSlots,
+          activeTasks: this.taskStore.getActiveTasks().length,
+          busy: this.taskStore.getActiveTasks().length >= this.config.maxTaskSlots,
+          workspaces: this.guard.listWorkspaces().map((w) => ({
+            id: w.id,
+            access: w.access,
+            description: w.description,
+          })),
+        };
+        return textAndJson(payload);
+      },
+    );
+
+    server.registerTool(
+      "task_submit",
+      {
+        description: "Submit a delegated task to this node's official agy ACP engine. Returns task_id immediately.",
+        inputSchema: {
+          request_id: z.string().min(1).max(128),
+          task: z.string().min(1).max(120_000),
+          workspace_id: z.string().min(1).max(64),
+          mode: z.enum(["default", "accept-edits", "plan"]).default("accept-edits"),
+          context: z.string().max(512_000).optional(),
+          timeout_seconds: z.number().int().min(10).max(7200).optional(),
+          grant_host_ops: z.enum(["none", "readonly", "verify", "readwrite"]).default("none"),
+          caller_workspace_id: z.string().max(64).optional(),
+          attachments: z
+            .array(
+              z.object({
+                name: z.string().min(1).max(200),
+                mime_type: z.string().min(1).max(100),
+                base64_data: z.string().min(1),
+              }),
+            )
+            .max(10)
+            .optional(),
+          call_chain: z
+            .object({
+              rootTaskId: z.string().min(1),
+              parentTaskId: z.string().optional(),
+              ancestors: z.array(z.string().min(1)).min(1),
+              deadlineEpochMs: z.number().int(),
+              maxDepth: z.number().int().min(1).max(8),
+            })
+            .optional(),
+        },
+      },
+      async (args) => {
+        const res = this.handleTaskSubmit(callerNodeId, args);
+        return textAndJson(res, res.error !== undefined);
+      },
+    );
+
+    server.registerTool(
+      "task_get",
+      {
+        description: "Poll task status and final summary. Supports 60-120s long-polling to save caller turns.",
+        inputSchema: {
+          task_id: z.string().min(1),
+          wait_seconds: z
+            .number()
+            .int()
+            .min(0)
+            .max(LIMITS.TASK_GET_MAX_WAIT_SECONDS)
+            .default(LIMITS.TASK_GET_DEFAULT_WAIT_SECONDS),
+        },
+      },
+      async (args) => {
+        const record = await this.taskStore.waitForUpdate(args.task_id, args.wait_seconds);
+        if (!record) {
+          return textAndJson({ error: "not_found", message: `Unknown task_id "${args.task_id}"` }, true);
+        }
+        return textAndJson(record, record.status === "failed" || record.status === "unknown");
+      },
+    );
+
+    server.registerTool(
+      "task_cancel",
+      {
+        description: "Cancel a running task via ACP session/cancel and terminate its process tree if needed.",
+        inputSchema: {
+          task_id: z.string().min(1),
+        },
+      },
+      async (args) => {
+        const res = await this.cancelTaskById(args.task_id);
+        return textAndJson(res);
+      },
+    );
+
+    server.registerTool(
+      "artifact_get",
+      {
+        description: "Read a registered task artifact in chunks (<= 256 KiB) with SHA-256 verification.",
+        inputSchema: {
+          artifact_id: z.string().min(1),
+          offset: z.number().int().min(0).default(0),
+          max_bytes: z.number().int().min(1).max(LIMITS.ARTIFACT_CHUNK_BYTES).default(LIMITS.ARTIFACT_CHUNK_BYTES),
+        },
+      },
+      async (args) => {
+        try {
+          const chunk = this.taskStore.readArtifactChunk(args.artifact_id, args.offset, args.max_bytes);
+          return textAndJson({
+            artifactId: chunk.artifact.artifactId,
+            relativePath: chunk.artifact.relativePath,
+            mimeType: chunk.artifact.mimeType,
+            totalBytes: chunk.artifact.sizeBytes,
+            sha256: chunk.artifact.sha256,
+            offset: chunk.offset,
+            chunkBytes: chunk.chunkBytes,
+            hasMore: chunk.hasMore,
+            base64Data: chunk.base64Data,
+          });
+        } catch (err: unknown) {
+          return textAndJson(
+            { error: "artifact_error", message: err instanceof Error ? err.message : String(err) },
+            true,
+          );
+        }
+      },
+    );
+
+    // ===================== Group B: Host Operations Tools (5) =====================
+
+    server.registerTool(
+      "host_list",
+      {
+        description: "List or search files inside an allowed workspace on this node.",
+        inputSchema: {
+          workspace_id: z.string().min(1),
+          relative_path: z.string().default("."),
+          query: z.string().optional(),
+          max_depth: z.number().int().min(0).max(10).default(4),
+          max_entries: z.number().int().min(1).max(1000).default(300),
+        },
+      },
+      async (args) => {
+        try {
+          const out = this.hostOps.hostList(callerNodeId, {
+            workspaceId: args.workspace_id,
+            relativePath: args.relative_path,
+            query: args.query,
+            maxDepth: args.max_depth,
+            maxEntries: args.max_entries,
+          });
+          return textAndJson(out);
+        } catch (err: unknown) {
+          return toolError(err);
+        }
+      },
+    );
+
+    server.registerTool(
+      "host_read",
+      {
+        description: "Read a text file (by line range) inside an allowed workspace on this node.",
+        inputSchema: {
+          workspace_id: z.string().min(1),
+          relative_path: z.string().min(1),
+          start_line: z.number().int().min(1).optional(),
+          end_line: z.number().int().min(1).optional(),
+        },
+      },
+      async (args) => {
+        try {
+          const out = this.hostOps.hostRead(callerNodeId, {
+            workspaceId: args.workspace_id,
+            relativePath: args.relative_path,
+            startLine: args.start_line,
+            endLine: args.end_line,
+          });
+          return textAndJson(out);
+        } catch (err: unknown) {
+          return toolError(err);
+        }
+      },
+    );
+
+    server.registerTool(
+      "host_edit",
+      {
+        description: "Edit or write a file inside a readwrite workspace on this node (protected by write lease).",
+        inputSchema: {
+          workspace_id: z.string().min(1),
+          relative_path: z.string().min(1),
+          mode: z.enum(["replace", "write"]),
+          target: z.string().optional(),
+          replacement: z.string().optional(),
+          content: z.string().optional(),
+          replace_all: z.boolean().optional(),
+        },
+      },
+      async (args) => {
+        try {
+          const out = this.hostOps.hostEdit(callerNodeId, {
+            workspaceId: args.workspace_id,
+            relativePath: args.relative_path,
+            mode: args.mode,
+            target: args.target,
+            replacement: args.replacement,
+            content: args.content,
+            replaceAll: args.replace_all,
+          });
+          return textAndJson(out);
+        } catch (err: unknown) {
+          return toolError(err);
+        }
+      },
+    );
+
+    server.registerTool(
+      "host_run_command",
+      {
+        description: "Run a test/build command inside a verify/readwrite workspace. Returns head+tail truncated output and fullLogPath.",
+        inputSchema: {
+          workspace_id: z.string().min(1),
+          command: z.string().min(1).max(4000),
+          relative_cwd: z.string().default("."),
+          timeout_seconds: z.number().int().min(1).max(1800).default(120),
+        },
+      },
+      async (args) => {
+        try {
+          const out = await this.hostOps.hostRunCommand(callerNodeId, {
+            workspaceId: args.workspace_id,
+            command: args.command,
+            relativeCwd: args.relative_cwd,
+            timeoutSeconds: args.timeout_seconds,
+          });
+          return textAndJson(out);
+        } catch (err: unknown) {
+          return toolError(err);
+        }
+      },
+    );
+
+    server.registerTool(
+      "host_screenshot",
+      {
+        description: "Capture this node's desktop (or a region) as a lightweight compressed image (<=1280px JPEG by default).",
+        inputSchema: {
+          workspace_id: z.string().optional(),
+          max_width: z.number().int().min(160).max(3840).optional(),
+          quality: z.number().int().min(30).max(100).optional(),
+          full_res: z.boolean().optional(),
+          region: z
+            .object({
+              x: z.number().int().min(0),
+              y: z.number().int().min(0),
+              width: z.number().int().min(10),
+              height: z.number().int().min(10),
+            })
+            .optional(),
+        },
+      },
+      async (args) => {
+        try {
+          const out = await this.hostOps.hostScreenshot(callerNodeId, {
+            workspaceId: args.workspace_id,
+            maxWidth: args.max_width,
+            quality: args.quality,
+            fullRes: args.full_res,
+            region: args.region,
+          });
+          if (!out.available || !out.filePath || !out.mimeType) {
+            return textAndJson(out, true);
+          }
+          const imgBase64 = fs.readFileSync(out.filePath).toString("base64");
+          return {
+            content: [
+              {
+                type: "text" as const,
+                text: JSON.stringify(out, null, 2),
+              },
+              {
+                type: "image" as const,
+                data: imgBase64,
+                mimeType: out.mimeType,
+              },
+            ],
+          };
+        } catch (err: unknown) {
+          return toolError(err);
+        }
+      },
+    );
+
+    return server;
+  }
+
+  private handleTaskSubmit(
+    callerNodeId: string,
+    args: {
+      request_id: string;
+      task: string;
+      workspace_id: string;
+      mode: OfficialAcpMode;
+      context?: string;
+      timeout_seconds?: number;
+      grant_host_ops: "none" | "readonly" | "verify" | "readwrite";
+      caller_workspace_id?: string;
+      attachments?: Array<{ name: string; mime_type: string; base64_data: string }>;
+      call_chain?: CallChainContext;
+    },
+  ): Record<string, unknown> {
+    const nowMs = Date.now();
+    const timeoutSec = Math.min(
+      args.timeout_seconds ?? this.config.defaultTaskTimeoutSeconds,
+      this.config.defaultTaskTimeoutSeconds,
+    );
+
+    const incomingChain: CallChainContext = args.call_chain ?? {
+      rootTaskId: `root_${crypto.randomBytes(6).toString("hex")}`,
+      ancestors: [callerNodeId],
+      deadlineEpochMs: nowMs + timeoutSec * 1000,
+      maxDepth: this.config.maxDelegationDepth,
+    };
+
+    let nextChain: CallChainContext;
+    try {
+      nextChain = this.loopGuard.validateDelegation(callerNodeId, incomingChain, nowMs);
+    } catch (err: unknown) {
+      return {
+        error: err instanceof MeshProtocolError ? err.code.toLowerCase() : "loop_error",
+        message: err instanceof Error ? err.message : String(err),
+      };
+    }
+
+    // Validate workspace exists on this receiving node
+    let workspaceRoot: string;
+    try {
+      workspaceRoot = this.guard.getWorkspace(args.workspace_id).canonicalRoot;
+    } catch (err: unknown) {
+      return {
+        error: "invalid_workspace",
+        message: err instanceof Error ? err.message : String(err),
+      };
+    }
+
+    // Idempotency check BEFORE checking slot busy so retries always get original task
+    let reserved;
+    try {
+      reserved = this.idempotency.checkOrReserve(
+        callerNodeId,
+        args.request_id,
+        {
+          task: args.task,
+          workspace_id: args.workspace_id,
+          mode: args.mode,
+          context: args.context ?? "",
+        },
+        () => `t_${crypto.randomBytes(5).toString("hex")}`,
+      );
+    } catch (err: unknown) {
+      return {
+        error: "idempotency_conflict",
+        message: err instanceof Error ? err.message : String(err),
+      };
+    }
+
+    if (reserved.deduplicated) {
+      const existing = this.taskStore.getTask(reserved.record.taskId);
+      return {
+        taskId: reserved.record.taskId,
+        status: existing?.status ?? reserved.record.status,
+        deduplicated: true,
+      };
+    }
+
+    if (this.activeHandles.size >= this.config.maxTaskSlots) {
+      return {
+        error: "busy",
+        message: `Node "${this.config.nodeId}" is busy (${this.activeHandles.size}/${this.config.maxTaskSlots} slots in use).`,
+      };
+    }
+
+    const taskId = reserved.record.taskId;
+    const nowIso = new Date().toISOString();
+    this.taskStore.createTask({
+      taskId,
+      requestId: args.request_id,
+      callerNodeId,
+      nodeId: this.config.nodeId,
+      workspaceId: args.workspace_id,
+      mode: args.mode,
+      status: "accepted",
+      summary: "Task accepted; starting official agy ACP session.",
+      callChain: nextChain,
+      toolEvents: [],
+      sideEffects: [],
+      artifacts: [],
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    });
+
+    // Inject ONLY the caller peer MCP when reverse host_ops is granted (avoids #1530 tool budget bloat)
+    const scopedMcpServers = [];
+    if (args.grant_host_ops !== "none") {
+      const callerPeer = this.config.peers.find((p) => p.nodeId === callerNodeId);
+      if (callerPeer) {
+        scopedMcpServers.push({
+          name: `peer-${callerNodeId}`,
+          command: process.execPath,
+          args: [this.cliScriptPath, ...formatPeerChainArgs(callerNodeId, nextChain, taskId)],
+        });
+      }
+    }
+
+    const fullPromptParts: string[] = [];
+    if (args.grant_host_ops !== "none" && args.caller_workspace_id) {
+      fullPromptParts.push(
+        `[Delegation Context] You are assisting node "${callerNodeId}" on workspace "${args.caller_workspace_id}" (access: ${args.grant_host_ops}). Use the peer-${callerNodeId} host_* tools to inspect/edit files, run test commands, and capture screenshots on "${callerNodeId}".`,
+      );
+    }
+    if (args.context) {
+      fullPromptParts.push(`Context:\n${args.context}`);
+    }
+    fullPromptParts.push(`Task:\n${args.task}`);
+
+    const remainingTimeoutSec = Math.max(
+      10,
+      Math.min(timeoutSec, Math.floor((nextChain.deadlineEpochMs - Date.now()) / 1000)),
+    );
+
+    const handle = this.acpRunner.start({
+      taskId,
+      cwd: workspaceRoot,
+      prompt: fullPromptParts.join("\n\n"),
+      mode: args.mode,
+      timeoutSeconds: remainingTimeoutSec,
+      idleWatchdogSeconds: this.config.watchdogIdleSeconds,
+      scopedMcpServers,
+      attachments: args.attachments?.map((a) => ({
+        mimeType: a.mime_type,
+        base64Data: a.base64_data,
+      })),
+      inProcessAgent: this.inProcessAgentFactory?.(),
+      onProgress: (ev) => {
+        const cur = this.taskStore.getTask(taskId);
+        if (cur && !isTerminalTaskStatus(cur.status)) {
+          if (ev.kind === "tool") {
+            cur.toolEvents.push(ev.summary);
+          }
+        }
+      },
+    });
+
+    this.activeHandles.set(taskId, handle);
+    this.taskStore.updateTask(taskId, { status: "running", summary: "Running in official agy ACP." });
+    this.idempotency.updateStatus(callerNodeId, args.request_id, "running");
+
+    void handle.promise.then((outcome) => {
+      this.activeHandles.delete(taskId);
+      let summary = outcome.summary;
+      // Truncate overly large inline summary (>64 KiB) to artifact
+      if (Buffer.byteLength(summary, "utf8") > LIMITS.INLINE_TEXT_MAX_BYTES) {
+        const inboxDir = this.guard.ensureInboxDir(args.workspace_id, taskId);
+        const fullTextPath = path.join(inboxDir, "result.txt");
+        fs.writeFileSync(fullTextPath, summary, "utf8");
+        const art = this.taskStore.registerArtifact(taskId, fullTextPath, "result.txt", "text/plain");
+        summary = `${summary.slice(0, 4000)}\n\n... [full output stored as artifact ${art.artifactId}]`;
+      }
+      this.taskStore.updateTask(taskId, {
+        status: outcome.status,
+        summary,
+        stopReason: outcome.stopReason,
+        errorCategory: outcome.errorCategory,
+        toolEvents: outcome.toolEvents,
+      });
+      this.idempotency.updateStatus(callerNodeId, args.request_id, outcome.status);
+    });
+
+    return {
+      taskId,
+      nodeId: this.config.nodeId,
+      status: "running",
+      deduplicated: false,
+    };
+  }
+
+  async cancelTaskById(taskId: string): Promise<Record<string, unknown>> {
+    const record = this.taskStore.getTask(taskId);
+    if (!record) {
+      return { ok: false, error: "not_found", message: `Unknown task_id "${taskId}"` };
+    }
+    if (isTerminalTaskStatus(record.status)) {
+      return { ok: true, taskId, status: record.status, message: "Task already in terminal state." };
+    }
+
+    this.taskStore.updateTask(taskId, { status: "cancelling", summary: "Cancelling task..." });
+    const handle = this.activeHandles.get(taskId);
+    if (handle) {
+      await handle.cancel("Cancelled by caller");
+      await handle.promise;
+    } else {
+      this.taskStore.updateTask(taskId, {
+        status: "unknown",
+        summary: "Task handle not found; state could not be confirmed.",
+      });
+    }
+    const latest = this.taskStore.getTask(taskId);
+    return {
+      ok: true,
+      taskId,
+      status: latest?.status ?? "unknown",
+      sideEffects: latest?.sideEffects ?? [],
+    };
+  }
+}
+
+function sendJson(res: ServerResponse, statusCode: number, body: unknown): void {
+  const payload = JSON.stringify(body);
+  res.writeHead(statusCode, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Content-Length": Buffer.byteLength(payload, "utf8"),
+  });
+  res.end(payload);
+}
+
+async function readJsonBody(req: IncomingMessage, maxBytes: number): Promise<unknown> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+
+  for await (const raw of req) {
+    const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
+    total += buf.length;
+    if (total > maxBytes) {
+      throw new MeshProtocolError(
+        "PAYLOAD_TOO_LARGE",
+        `Request body exceeded hard limit of ${maxBytes} bytes.`,
+      );
+    }
+    chunks.push(buf);
+  }
+
+  const text = Buffer.concat(chunks).toString("utf8").trim();
+  if (!text) {
+    return {};
+  }
+  return JSON.parse(text);
+}
+
+function textAndJson(payload: unknown, isError = false) {
+  return {
+    isError,
+    content: [
+      {
+        type: "text" as const,
+        text: JSON.stringify(payload, null, 2),
+      },
+    ],
+  };
+}
+
+function toolError(err: unknown) {
+  return textAndJson(
+    {
+      error: err instanceof Error ? err.name : "Error",
+      message: err instanceof Error ? err.message : String(err),
+    },
+    true,
+  );
 }

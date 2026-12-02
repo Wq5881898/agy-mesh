@@ -1,0 +1,434 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { after, before, describe, it } from "node:test";
+import * as acp from "@agentclientprotocol/sdk";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { AcpRunner, classifyAcpError } from "../src/acp-runner/index.js";
+import { removePeerFromAgyMcpConfig, upsertPeerInAgyMcpConfig } from "../src/cli-ops/mcp-config.js";
+import { pairWithRemoteCode } from "../src/cli-ops/pair.js";
+import { createDefaultConfig, loadNodeConfig, saveNodeConfig } from "../src/config/store.js";
+import { MeshServer } from "../src/mesh-server/index.js";
+import { TaskStore } from "../src/mesh-server/task-store.js";
+
+function createMockAcpAgent(behavior: "ok" | "needs_approval" | "hang" | "slow_cancel"): acp.AgentApp {
+  return acp
+    .agent({ name: "mock-agy" })
+    .onRequest(acp.methods.agent.initialize, async () => ({
+      protocolVersion: acp.PROTOCOL_VERSION,
+      agentCapabilities: {
+        promptCapabilities: { image: true },
+      },
+    }))
+    .onRequest(acp.methods.agent.session.new, async () => ({
+      sessionId: "sess_mock_1",
+      modes: {
+        currentModeId: "default",
+        availableModes: [
+          { id: "default", name: "Default" },
+          { id: "accept-edits", name: "Accept Edits" },
+          { id: "plan", name: "Plan" },
+        ],
+      },
+    }))
+    .onRequest(acp.methods.agent.session.setMode, async () => ({}))
+    .onNotification(acp.methods.agent.session.cancel, () => {
+      // handled via signal / polling
+    })
+    .onRequest(acp.methods.agent.session.prompt, async (ctx) => {
+      const sid = ctx.params.sessionId;
+      // Emit a thought chunk that MUST be ignored by AcpRunner
+      await ctx.client.notify(acp.methods.client.session.update, {
+        sessionId: sid,
+        update: {
+          sessionUpdate: "agent_thought_chunk",
+          content: { type: "text", text: "SECRET_INTERNAL_THOUGHT" },
+        },
+      });
+
+      if (behavior === "needs_approval") {
+        await ctx.client.request(acp.methods.client.session.requestPermission, {
+          sessionId: sid,
+          toolCall: {
+            toolCallId: "tc_1",
+            title: "Run destructive command",
+          },
+          options: [
+            { optionId: "allow", name: "Allow", kind: "allow_once" },
+            { optionId: "reject", name: "Reject", kind: "reject_once" },
+          ],
+        });
+        return { stopReason: "cancelled" };
+      }
+
+      if (behavior === "hang" || behavior === "slow_cancel") {
+        await new Promise((r) => setTimeout(r, 1500));
+        return { stopReason: "cancelled" };
+      }
+
+      await ctx.client.notify(acp.methods.client.session.update, {
+        sessionId: sid,
+        update: {
+          sessionUpdate: "tool_call",
+          toolCallId: "tc_read",
+          title: "host_read src/app.ts",
+          status: "completed",
+        },
+      });
+
+      await ctx.client.notify(acp.methods.client.session.update, {
+        sessionId: sid,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Fixed bug and verified tests." },
+        },
+      });
+
+      return { stopReason: "end_turn" };
+    });
+}
+
+describe("Stage 2: ACP Runner & Error Classification", () => {
+  it("classifies quota_exhausted vs account_suspended accurately", () => {
+    assert.equal(classifyAcpError("HTTP 429 quota exceeded"), "quota_exhausted");
+    assert.equal(classifyAcpError("Account suspended for Terms of Service violation"), "account_suspended");
+    assert.equal(classifyAcpError("Unauthenticated: login required"), "auth_expired");
+    assert.equal(classifyAcpError("Verification required (CAPTCHA)"), "needs_verification");
+  });
+
+  it("streams text updates while stripping agent_thought_chunk", async () => {
+    const runner = new AcpRunner({ agyPath: "agy" });
+    const out = await runner.run({
+      taskId: "t_ok",
+      cwd: process.cwd(),
+      prompt: "Say hello",
+      mode: "accept-edits",
+      timeoutSeconds: 10,
+      inProcessAgent: createMockAcpAgent("ok"),
+    });
+
+    assert.equal(out.status, "completed");
+    assert.equal(out.summary, "Fixed bug and verified tests.");
+    assert.ok(!out.summary.includes("SECRET_INTERNAL_THOUGHT"));
+    assert.ok(out.toolEvents.some((e) => e.includes("host_read")));
+  });
+
+  it("stops cleanly with needs_approval when agent requests unapproved permission", async () => {
+    const runner = new AcpRunner({ agyPath: "agy" });
+    const out = await runner.run({
+      taskId: "t_perm",
+      cwd: process.cwd(),
+      prompt: "Do risky op",
+      mode: "accept-edits",
+      timeoutSeconds: 10,
+      inProcessAgent: createMockAcpAgent("needs_approval"),
+    });
+
+    assert.equal(out.status, "needs_approval");
+    assert.equal(out.errorCategory, "permission_denied");
+    assert.ok(out.summary.includes("Run destructive command"));
+  });
+
+  it("cancels an active ACP turn cleanly", async () => {
+    const runner = new AcpRunner({ agyPath: "agy" });
+    const handle = runner.start({
+      taskId: "t_cancel",
+      cwd: process.cwd(),
+      prompt: "Wait forever",
+      mode: "plan",
+      timeoutSeconds: 10,
+      inProcessAgent: createMockAcpAgent("slow_cancel"),
+    });
+    await new Promise((r) => setTimeout(r, 80));
+    await handle.cancel("User requested cancel");
+    const out = await handle.promise;
+    assert.equal(out.status, "cancelled");
+  });
+});
+
+describe("Stage 2: MeshServer Streamable HTTP, PIN Pairing, MCP Tools & UI", () => {
+  let tmpBase: string;
+  let wsB: string;
+  let cfgDirA: string;
+  let cfgDirB: string;
+  let stateDirB: string;
+  let mcpConfigA: string;
+  let serverB: MeshServer;
+  let portB: number;
+
+  before(async () => {
+    tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "agy-mesh-s2-"));
+    wsB = path.join(tmpBase, "ws-b");
+    cfgDirA = path.join(tmpBase, "cfg-a");
+    cfgDirB = path.join(tmpBase, "cfg-b");
+    stateDirB = path.join(tmpBase, "state-b");
+    mcpConfigA = path.join(tmpBase, "agy-a", "mcp_config.json");
+
+    fs.mkdirSync(path.join(wsB, "src"), { recursive: true });
+    fs.writeFileSync(path.join(wsB, "src", "demo.ts"), "export const v = 1;\n", "utf8");
+
+    // Pre-existing MCP server on A must be preserved when pairing adds peer-node-b
+    fs.mkdirSync(path.dirname(mcpConfigA), { recursive: true });
+    fs.writeFileSync(
+      mcpConfigA,
+      JSON.stringify({ mcpServers: { "existing-tool": { command: "echo", args: ["ok"] } } }, null, 2),
+      "utf8",
+    );
+
+    const configA = createDefaultConfig({
+      nodeId: "node-a",
+      bindHost: "127.0.0.1",
+      port: 18765,
+      agyPath: "agy",
+      os: "windows",
+      workspaces: [],
+    });
+    saveNodeConfig(path.join(cfgDirA, "config.json"), configA);
+
+    const freePortB = await new Promise<number>((resolve, reject) => {
+      const s = net.createServer();
+      s.once("error", reject);
+      s.listen(0, "127.0.0.1", () => {
+        const a = s.address();
+        const p = a && typeof a === "object" ? a.port : 28765;
+        s.close(() => resolve(p));
+      });
+    });
+
+    const configB = createDefaultConfig({
+      nodeId: "node-b",
+      bindHost: "127.0.0.1",
+      port: freePortB,
+      agyPath: "agy",
+      os: "linux",
+      workspaces: [{ id: "demo", path: wsB, access: "readwrite" }],
+    });
+    saveNodeConfig(path.join(cfgDirB, "config.json"), configB);
+
+    serverB = new MeshServer(configB, {
+      configFile: path.join(cfgDirB, "config.json"),
+      stateDir: stateDirB,
+      enableUi: true,
+      inProcessAgentFactory: () => createMockAcpAgent("ok"),
+    });
+    const addr = await serverB.start();
+    portB = addr.port;
+  });
+
+  after(async () => {
+    await serverB.stop();
+    fs.rmSync(tmpBase, { recursive: true, force: true });
+  });
+
+  it("serves public /health, rejects unauthenticated /status and /mcp, pairs via 6-digit PIN, and runs bidirectional MCP tools + /ui", async () => {
+    // 1. Public /health works without auth
+    const healthRes = await fetch(`http://127.0.0.1:${portB}/health`);
+    assert.equal(healthRes.status, 200);
+    const health = (await healthRes.json()) as { app: string; nodeId: string };
+    assert.equal(health.app, "agy-mesh");
+    assert.equal(health.nodeId, "node-b");
+
+    // 2. Unauthenticated /status and /mcp return 401
+    const unauthStatus = await fetch(`http://127.0.0.1:${portB}/status`);
+    assert.equal(unauthStatus.status, 401);
+    const unauthMcp = await fetch(`http://127.0.0.1:${portB}/mcp`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+    });
+    assert.equal(unauthMcp.status, 401);
+
+    // 3. 6-digit PIN bidirectional pairing
+    const win = serverB.openPairingWindow(30);
+    const pairResult = await pairWithRemoteCode({
+      targetHost: "127.0.0.1",
+      port: portB,
+      code: win.code,
+      cliScriptPath: path.resolve("dist/src/cli.js"),
+      configDir: cfgDirA,
+      mcpConfigPath: mcpConfigA,
+    });
+    assert.equal(pairResult.peerNodeId, "node-b");
+
+    // Verify existing MCP server on A was preserved + .bak created
+    const mcpJson = JSON.parse(fs.readFileSync(mcpConfigA, "utf8")) as {
+      mcpServers: Record<string, unknown>;
+    };
+    assert.ok(mcpJson.mcpServers["existing-tool"]);
+    assert.ok(mcpJson.mcpServers["peer-node-b"]);
+    assert.ok(fs.existsSync(`${mcpConfigA}.bak`));
+
+    // Verify helper removePeerFromAgyMcpConfig works cleanly on a copy
+    const tempMcpCopy = path.join(tmpBase, "mcp_copy.json");
+    upsertPeerInAgyMcpConfig({
+      mcpConfigPath: tempMcpCopy,
+      peerNodeId: "node-b",
+      cliScriptPath: path.resolve("dist/src/cli.js"),
+    });
+    assert.equal(removePeerFromAgyMcpConfig({ mcpConfigPath: tempMcpCopy, peerNodeId: "node-b" }), true);
+
+    // 4. Connect real MCP Streamable HTTP Client from node-a -> node-b
+    const cfgA = loadNodeConfig(path.join(cfgDirA, "config.json"));
+    const peerB = cfgA.peers.find((p) => p.nodeId === "node-b");
+    assert.ok(peerB);
+
+    const client = new Client({ name: "test-client-a", version: "0.2.0" });
+    const transport = new StreamableHTTPClientTransport(new URL(peerB.url), {
+      requestInit: {
+        headers: { Authorization: `Bearer ${peerB.token}` },
+      },
+    });
+    await client.connect(transport);
+
+    try {
+      // 4a. node_info
+      const infoRes = await client.callTool({ name: "node_info", arguments: {} });
+      const infoJson = JSON.parse(((infoRes.content as Array<{ text: string }>)[0])!.text) as {
+        nodeId: string;
+        busy: boolean;
+      };
+      assert.equal(infoJson.nodeId, "node-b");
+      assert.equal(infoJson.busy, false);
+
+      // 4b. host_edit + host_read + host_run_command over Streamable HTTP MCP
+      const editRes = await client.callTool({
+        name: "host_edit",
+        arguments: {
+          workspace_id: "demo",
+          relative_path: "src/demo.ts",
+          mode: "replace",
+          target: "v = 1",
+          replacement: "v = 99",
+        },
+      });
+      assert.equal(editRes.isError, false);
+
+      const readRes = await client.callTool({
+        name: "host_read",
+        arguments: { workspace_id: "demo", relative_path: "src/demo.ts" },
+      });
+      const readJson = JSON.parse(((readRes.content as Array<{ text: string }>)[0])!.text) as {
+        content: string;
+      };
+      assert.ok(readJson.content.includes("v = 99"));
+
+      // 4c. task_submit + idempotency + task_get long-poll
+      const subRes = await client.callTool({
+        name: "task_submit",
+        arguments: {
+          request_id: "req_e2e_1",
+          task: "Verify mock ACP execution",
+          workspace_id: "demo",
+          mode: "accept-edits",
+        },
+      });
+      const subJson = JSON.parse(((subRes.content as Array<{ text: string }>)[0])!.text) as {
+        taskId: string;
+        deduplicated: boolean;
+      };
+      assert.ok(subJson.taskId.startsWith("t_"));
+      assert.equal(subJson.deduplicated, false);
+
+      // Duplicate retry returns same taskId
+      const dupRes = await client.callTool({
+        name: "task_submit",
+        arguments: {
+          request_id: "req_e2e_1",
+          task: "Verify mock ACP execution",
+          workspace_id: "demo",
+          mode: "accept-edits",
+        },
+      });
+      const dupJson = JSON.parse(((dupRes.content as Array<{ text: string }>)[0])!.text) as {
+        taskId: string;
+        deduplicated: boolean;
+      };
+      assert.equal(dupJson.taskId, subJson.taskId);
+      assert.equal(dupJson.deduplicated, true);
+
+      // Poll until completed
+      const getRes = await client.callTool({
+        name: "task_get",
+        arguments: { task_id: subJson.taskId, wait_seconds: 5 },
+      });
+      const taskState = JSON.parse(((getRes.content as Array<{ text: string }>)[0])!.text) as {
+        status: string;
+        summary: string;
+      };
+      assert.equal(taskState.status, "completed");
+      assert.equal(taskState.summary, "Fixed bug and verified tests.");
+
+      // 4d. Loop cycle A -> B -> A must be rejected
+      const loopRes = await client.callTool({
+        name: "task_submit",
+        arguments: {
+          request_id: "req_loop_1",
+          task: "Should be blocked",
+          workspace_id: "demo",
+          mode: "plan",
+          call_chain: {
+            rootTaskId: "root_loop",
+            ancestors: ["node-b", "node-a"],
+            deadlineEpochMs: Date.now() + 60_000,
+            maxDepth: 3,
+          },
+        },
+      });
+      assert.equal(loopRes.isError, true);
+      const loopJson = JSON.parse(((loopRes.content as Array<{ text: string }>)[0])!.text) as {
+        error: string;
+      };
+      assert.equal(loopJson.error, "loop_detected");
+    } finally {
+      await client.close();
+    }
+
+    // 5. Local Web UI (/ui) and /api/mesh-status work on loopback
+    const uiRes = await fetch(`http://127.0.0.1:${portB}/ui`);
+    assert.equal(uiRes.status, 200);
+    const uiHtml = await uiRes.text();
+    assert.ok(uiHtml.includes("agy-mesh 本机监控看板"));
+
+    const apiRes = await fetch(`http://127.0.0.1:${portB}/api/mesh-status`);
+    assert.equal(apiRes.status, 200);
+    const apiData = (await apiRes.json()) as {
+      tasks: Array<{ status: string }>;
+      audits: Array<{ tool: string }>;
+    };
+    assert.ok(apiData.tasks.some((t) => t.status === "completed"));
+    assert.ok(apiData.audits.some((a) => a.tool === "host_edit"));
+  });
+
+  it("marks previously in-flight tasks as unknown after TaskStore restart (never auto-replays)", () => {
+    const dir = path.join(tmpBase, "restart-tasks");
+    const store1 = new TaskStore(dir);
+    store1.createTask({
+      taskId: "t_inflight",
+      requestId: "req_restart",
+      callerNodeId: "node-a",
+      nodeId: "node-b",
+      workspaceId: "demo",
+      mode: "accept-edits",
+      status: "running",
+      summary: "Still running before crash",
+      callChain: {
+        rootTaskId: "root_1",
+        ancestors: ["node-a", "node-b"],
+        deadlineEpochMs: Date.now() + 60_000,
+        maxDepth: 3,
+      },
+      toolEvents: [],
+      sideEffects: [],
+      artifacts: [],
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    });
+
+    const store2 = new TaskStore(dir);
+    const recovered = store2.getTask("t_inflight");
+    assert.equal(recovered?.status, "unknown");
+  });
+});
