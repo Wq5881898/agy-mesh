@@ -10,6 +10,9 @@ export interface TailscalePeerInfo {
   os: string;
   online: boolean;
   self: boolean;
+  userId?: number;
+  sameOwner: boolean;
+  shareeNode: boolean;
 }
 
 export interface DiscoveredNode extends TailscalePeerInfo {
@@ -18,6 +21,7 @@ export interface DiscoveredNode extends TailscalePeerInfo {
   meshNodeId?: string;
   meshVersion?: string;
   capabilities?: string[];
+  autoJoin?: boolean;
   error?: string;
 }
 
@@ -27,11 +31,37 @@ interface RawTailscaleNode {
   TailscaleIPs?: string[];
   OS?: string;
   Online?: boolean;
+  UserID?: number;
+  ShareeNode?: boolean;
 }
 
 interface RawTailscaleStatus {
   Self?: RawTailscaleNode;
   Peer?: Record<string, RawTailscaleNode>;
+}
+
+export function normalizeRemoteIpv4(rawAddr: string | undefined): string {
+  if (!rawAddr) {
+    return "";
+  }
+  const trimmed = rawAddr.trim();
+  if (trimmed.startsWith("::ffff:")) {
+    return trimmed.slice("::ffff:".length);
+  }
+  return trimmed;
+}
+
+export function isTailscaleCgnatIpv4(ip: string): boolean {
+  const parts = ip.split(".");
+  if (parts.length !== 4) {
+    return false;
+  }
+  const nums = parts.map((p) => Number.parseInt(p, 10));
+  if (nums.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+    return false;
+  }
+  // 100.64.0.0/10 => 100.64.0.0 - 100.127.255.255
+  return nums[0] === 100 && nums[1]! >= 64 && nums[1]! <= 127;
 }
 
 export async function listTailscaleNodes(): Promise<TailscalePeerInfo[]> {
@@ -42,6 +72,7 @@ export async function listTailscaleNodes(): Promise<TailscalePeerInfo[]> {
   });
 
   const data = JSON.parse(stdout) as RawTailscaleStatus;
+  const selfUserId = typeof data.Self?.UserID === "number" ? data.Self.UserID : undefined;
   const nodes: TailscalePeerInfo[] = [];
 
   const pushNode = (raw: RawTailscaleNode | undefined, self: boolean): void => {
@@ -52,6 +83,11 @@ export async function listTailscaleNodes(): Promise<TailscalePeerInfo[]> {
     if (!ipv4) {
       return;
     }
+    const userId = typeof raw.UserID === "number" ? raw.UserID : undefined;
+    const shareeNode = Boolean(raw.ShareeNode);
+    const sameOwner = self
+      ? true
+      : selfUserId !== undefined && userId !== undefined && userId === selfUserId && !shareeNode;
     nodes.push({
       hostName: raw.HostName || ipv4,
       dnsName: (raw.DNSName || "").replace(/\.$/, ""),
@@ -59,6 +95,9 @@ export async function listTailscaleNodes(): Promise<TailscalePeerInfo[]> {
       os: raw.OS || "unknown",
       online: self ? true : Boolean(raw.Online),
       self,
+      userId,
+      sameOwner,
+      shareeNode,
     });
   };
 
@@ -70,6 +109,74 @@ export async function listTailscaleNodes(): Promise<TailscalePeerInfo[]> {
   }
 
   return nodes;
+}
+
+let cachedTailscaleNodes: { fetchedAtMs: number; nodes: TailscalePeerInfo[] } | null = null;
+const TAILSCALE_CACHE_TTL_MS = 15_000;
+
+export async function listTailscaleNodesCached(forceRefresh = false): Promise<TailscalePeerInfo[]> {
+  const now = Date.now();
+  if (!forceRefresh && cachedTailscaleNodes && now - cachedTailscaleNodes.fetchedAtMs < TAILSCALE_CACHE_TTL_MS) {
+    return cachedTailscaleNodes.nodes;
+  }
+  const nodes = await listTailscaleNodes();
+  cachedTailscaleNodes = { fetchedAtMs: now, nodes };
+  return nodes;
+}
+
+export interface TailscalePeerVerificationResult {
+  ok: boolean;
+  reason?: string;
+  peer?: TailscalePeerInfo;
+}
+
+/**
+ * Verifies that an incoming TCP socket source IP belongs to an online Tailscale peer owned
+ * by the exact same Tailscale account (`peer.UserID === Self.UserID` and not a shared external node).
+ */
+export async function verifyTailscaleSameOwnerPeer(
+  rawSourceIp: string | undefined,
+): Promise<TailscalePeerVerificationResult> {
+  const ip = normalizeRemoteIpv4(rawSourceIp);
+  if (!isTailscaleCgnatIpv4(ip)) {
+    return {
+      ok: false,
+      reason: `Source IP "${ip || "unknown"}" is not a Tailscale CGNAT (100.64.0.0/10) address.`,
+    };
+  }
+
+  const checkAgainst = (nodes: TailscalePeerInfo[]): TailscalePeerVerificationResult => {
+    const match = nodes.find((n) => !n.self && n.ipv4 === ip);
+    if (!match) {
+      return { ok: false, reason: `Source IP "${ip}" is not a known peer in local tailscale status.` };
+    }
+    if (!match.online) {
+      return { ok: false, reason: `Peer "${match.hostName}" (${ip}) is marked offline in Tailscale.` };
+    }
+    if (match.shareeNode || !match.sameOwner) {
+      return {
+        ok: false,
+        reason: `Peer "${match.hostName}" (${ip}) does not belong to the same Tailscale owner account.`,
+      };
+    }
+    return { ok: true, peer: match };
+  };
+
+  try {
+    const cached = await listTailscaleNodesCached(false);
+    const firstTry = checkAgainst(cached);
+    if (firstTry.ok) {
+      return firstTry;
+    }
+    // Refresh once on miss so newly joined Tailscale nodes are picked up immediately
+    const fresh = await listTailscaleNodesCached(true);
+    return checkAgainst(fresh);
+  } catch (err: unknown) {
+    return {
+      ok: false,
+      reason: `Failed to query local tailscale status: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
 }
 
 export async function probeNodeHealth(
@@ -96,6 +203,7 @@ export async function probeNodeHealth(
       nodeId?: string;
       version?: string;
       capabilities?: string[];
+      autoJoin?: boolean;
     };
     if (body.app !== "agy-mesh") {
       return { ...node, port, meshDetected: false, error: "not an agy-mesh endpoint" };
@@ -107,6 +215,7 @@ export async function probeNodeHealth(
       meshNodeId: body.nodeId,
       meshVersion: body.version,
       capabilities: body.capabilities,
+      autoJoin: Boolean(body.autoJoin),
     };
   } catch (err: unknown) {
     const name = err instanceof Error ? err.name : "";

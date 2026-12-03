@@ -12,6 +12,16 @@ import {
   type ActiveAcpTaskHandle,
   type AutoApproveMcpTool,
 } from "../acp-runner/index.js";
+import {
+  AutoMeshReconciler,
+  type AutoJoinOutcome,
+} from "../cli-ops/auto-mesh.js";
+import {
+  normalizeRemoteIpv4,
+  verifyTailscaleSameOwnerPeer,
+  type DiscoveredNode,
+  type TailscalePeerVerificationResult,
+} from "../cli-ops/discover.js";
 import { upsertPeerInAgyMcpConfig } from "../cli-ops/mcp-config.js";
 import { getAgyMeshPaths } from "../config/paths.js";
 import {
@@ -203,9 +213,15 @@ export interface MeshServerOptions {
   stateDir?: string;
   cliScriptPath?: string;
   enableUi?: boolean;
-  /** When true, also registers newly PIN-paired peers in official agy's mcp_config.json. */
+  /** When true, also registers newly PIN-paired or auto-joined peers in official agy's mcp_config.json. */
   updateAgyMcpConfigOnPair?: boolean;
   mcpConfigPath?: string;
+  /** Enable background Tailscale auto-discovery & auto-join reconciler (defaults to config.autoJoin). */
+  enableAutoMeshReconciler?: boolean;
+  autoMeshIntervalMs?: number;
+  autoMeshDiscoverFn?: (port: number) => Promise<DiscoveredNode[]>;
+  /** Override Tailscale same-owner source IP verification (for deterministic local tests). */
+  verifyAutoJoinSource?: (rawSourceIp: string | undefined) => Promise<TailscalePeerVerificationResult>;
   /** Optional test hook: route delegated tasks to an in-process ACP AgentApp. */
   inProcessAgentFactory?: () => acp.AgentApp;
 }
@@ -227,6 +243,11 @@ export class MeshServer {
   private readonly updateAgyMcpConfigOnPair: boolean;
   private readonly mcpConfigPath: string;
   private readonly inProcessAgentFactory?: () => acp.AgentApp;
+  private readonly verifyAutoJoinSource: (
+    rawSourceIp: string | undefined,
+  ) => Promise<TailscalePeerVerificationResult>;
+  private readonly autoMeshReconciler: AutoMeshReconciler | null;
+  private readonly autoJoinInFlight = new Set<string>();
   private readonly activeHandles = new Map<string, ActiveAcpTaskHandle>();
   private readonly startedAtMs = Date.now();
 
@@ -241,6 +262,7 @@ export class MeshServer {
     this.enableUi = options.enableUi ?? true;
     this.updateAgyMcpConfigOnPair = options.updateAgyMcpConfigOnPair ?? false;
     this.inProcessAgentFactory = options.inProcessAgentFactory;
+    this.verifyAutoJoinSource = options.verifyAutoJoinSource ?? verifyTailscaleSameOwnerPeer;
 
     const paths = getAgyMeshPaths({ stateDir: options.stateDir });
     this.screenshotsDir = paths.screenshotsDir;
@@ -266,6 +288,28 @@ export class MeshServer {
       clientVersion: APP_VERSION,
     });
     this.loopGuard = new LoopGuard(config.nodeId, config.maxDelegationDepth);
+
+    const shouldEnableAutoMesh = options.enableAutoMeshReconciler ?? Boolean(config.autoJoin);
+    this.autoMeshReconciler = shouldEnableAutoMesh
+      ? new AutoMeshReconciler({
+          selfConfig: this.config,
+          getSelfAddress: () => this.getAddress(),
+          configFile: this.configFile,
+          updateAgyMcpConfig: this.updateAgyMcpConfigOnPair,
+          mcpConfigPath: this.mcpConfigPath,
+          cliScriptPath: this.cliScriptPath,
+          intervalMs: options.autoMeshIntervalMs,
+          discoverFn: options.autoMeshDiscoverFn,
+          onLog: (msg) => console.error(msg),
+        })
+      : null;
+  }
+
+  async reconcileAutoMeshNow(): Promise<AutoJoinOutcome[]> {
+    if (!this.autoMeshReconciler) {
+      return [];
+    }
+    return this.autoMeshReconciler.reconcileOnce({ immediate: true });
   }
 
   openPairingWindow(ttlSeconds = 60): PairingWindow {
@@ -327,6 +371,10 @@ export class MeshServer {
       }
     }
 
+    if (this.autoMeshReconciler) {
+      this.autoMeshReconciler.start();
+    }
+
     return this.getAddress();
   }
 
@@ -336,6 +384,7 @@ export class MeshServer {
     }
 
     const doStop = async (): Promise<void> => {
+      this.autoMeshReconciler?.stop();
       const handles = Array.from(this.activeHandles.values());
       this.activeHandles.clear();
 
@@ -407,6 +456,7 @@ export class MeshServer {
         os: detectNodeOs(),
         capabilities: this.config.capabilities,
         pairingOpen: Boolean(this.pairingWindow && this.pairingWindow.expiresAtMs > Date.now()),
+        autoJoin: Boolean(this.config.autoJoin),
       });
       return;
     }
@@ -414,6 +464,12 @@ export class MeshServer {
     // 2. Temporary 6-digit PIN pairing exchange (only active during explicit `pair --accept`)
     if (req.method === "POST" && url.pathname === "/pair/exchange") {
       await this.handlePairExchange(req, res);
+      return;
+    }
+
+    // 2b. Zero-key same-Tailscale-owner automatic mesh pairing (`agy-mesh up`)
+    if (req.method === "POST" && url.pathname === "/pair/auto-join") {
+      await this.handleAutoJoin(req, res);
       return;
     }
 
@@ -530,6 +586,180 @@ export class MeshServer {
     }
   }
 
+  private async handleAutoJoin(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    // 1. Auto-join must be explicitly enabled on this node (`agy-mesh up` sets autoJoin: true)
+    if (!this.config.autoJoin) {
+      sendJson(res, 403, {
+        error: "auto_join_disabled",
+        message: "Automatic mesh pairing is disabled on this node.",
+      });
+      return;
+    }
+
+    // 2. Verify authentic TCP source IP belongs to an online same-owner Tailscale peer
+    const sourceIp = normalizeRemoteIpv4(req.socket.remoteAddress);
+    const verified = await this.verifyAutoJoinSource(sourceIp);
+    if (!verified.ok) {
+      sendJson(res, 403, {
+        error: "untrusted_peer",
+        message: verified.reason || "Source IP failed Tailscale same-owner verification.",
+      });
+      return;
+    }
+
+    let body: {
+      peerNodeId?: string;
+      peerUrl?: string;
+      peerOs?: NodeConfig["peers"][number]["os"];
+      peerCapabilities?: string[];
+      tokenForAcceptor?: string;
+    };
+    try {
+      body = (await readJsonBody(req, 64 * 1024)) as typeof body;
+    } catch (err: unknown) {
+      sendJson(res, 400, {
+        error: "invalid_json",
+        message: err instanceof Error ? err.message : String(err),
+      });
+      return;
+    }
+
+    const peerNodeId = body.peerNodeId?.trim();
+    const peerUrlRaw = body.peerUrl?.trim();
+    const tokenForAcceptor = body.tokenForAcceptor?.trim();
+
+    if (
+      !peerNodeId ||
+      !/^[a-zA-Z0-9._-]{1,64}$/.test(peerNodeId) ||
+      peerNodeId === this.config.nodeId ||
+      !peerUrlRaw ||
+      !tokenForAcceptor ||
+      tokenForAcceptor.length < 16
+    ) {
+      sendJson(res, 400, {
+        error: "invalid_request",
+        message: "Invalid peerNodeId, peerUrl, or tokenForAcceptor.",
+      });
+      return;
+    }
+
+    // 3. Verify claimed callback URL matches the authenticated TCP source IP & valid port
+    let parsedPeerUrl: URL;
+    try {
+      parsedPeerUrl = new URL(peerUrlRaw);
+    } catch {
+      sendJson(res, 400, { error: "invalid_url", message: "peerUrl is not a valid URL." });
+      return;
+    }
+    const portNum = parsedPeerUrl.port ? Number.parseInt(parsedPeerUrl.port, 10) : 80;
+    if (
+      parsedPeerUrl.protocol !== "http:" ||
+      parsedPeerUrl.hostname !== sourceIp ||
+      !Number.isInteger(portNum) ||
+      portNum < 1024 ||
+      portNum > 65535
+    ) {
+      sendJson(res, 403, {
+        error: "url_source_mismatch",
+        message: `Claimed peerUrl host "${parsedPeerUrl.hostname}" does not match verified source IP "${sourceIp}".`,
+      });
+      return;
+    }
+
+    if (this.autoJoinInFlight.has(peerNodeId)) {
+      sendJson(res, 409, {
+        error: "pair_in_progress",
+        message: `Auto-join for "${peerNodeId}" is already in progress.`,
+      });
+      return;
+    }
+
+    this.autoJoinInFlight.add(peerNodeId);
+    try {
+      // 4. Idempotency guard: if peer is already paired AND existing token still authenticates,
+      //    do not overwrite active credentials (prevents dual-init race clobbering).
+      const existingPeer = this.config.peers.find((p) => p.nodeId === peerNodeId);
+      const existingInbound = this.config.inboundClients.find(
+        (c) => c.callerNodeId === peerNodeId && !c.revoked,
+      );
+      if (existingPeer && existingInbound) {
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 2500);
+        let healthy = false;
+        try {
+          const stRes = await fetch(existingPeer.url.replace(/\/mcp\/?$/, "/status"), {
+            headers: { Authorization: `Bearer ${existingPeer.token}` },
+            signal: ctrl.signal,
+          });
+          healthy = stRes.ok;
+        } catch {
+          healthy = false;
+        } finally {
+          clearTimeout(timer);
+        }
+        if (healthy) {
+          sendJson(res, 200, {
+            ok: true,
+            alreadyPaired: true,
+            nodeId: this.config.nodeId,
+            os: detectNodeOs(),
+            capabilities: this.config.capabilities,
+          });
+          return;
+        }
+      }
+
+      const issuedToken = generateNodeToken();
+      const nowIso = new Date().toISOString();
+
+      this.config.inboundClients = this.config.inboundClients.filter(
+        (c) => c.callerNodeId !== peerNodeId,
+      );
+      this.config.inboundClients.push({
+        callerNodeId: peerNodeId,
+        tokenHash: hashNodeToken(issuedToken),
+        issuedAt: nowIso,
+      });
+
+      this.config.peers = this.config.peers.filter((p) => p.nodeId !== peerNodeId);
+      this.config.peers.push({
+        nodeId: peerNodeId,
+        url: peerUrlRaw,
+        token: tokenForAcceptor,
+        os: body.peerOs,
+        capabilities: body.peerCapabilities,
+        addedAt: nowIso,
+      });
+
+      if (this.configFile) {
+        saveNodeConfig(this.configFile, this.config);
+      }
+      if (this.updateAgyMcpConfigOnPair) {
+        upsertPeerInAgyMcpConfig({
+          mcpConfigPath: this.mcpConfigPath,
+          peerNodeId,
+          cliScriptPath: this.cliScriptPath,
+        });
+      }
+
+      sendJson(res, 200, {
+        ok: true,
+        alreadyPaired: false,
+        nodeId: this.config.nodeId,
+        os: detectNodeOs(),
+        capabilities: this.config.capabilities,
+        tokenForPeer: issuedToken,
+      });
+    } catch (err: unknown) {
+      sendJson(res, 400, {
+        error: "auto_join_failed",
+        message: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      this.autoJoinInFlight.delete(peerNodeId);
+    }
+  }
+
   private async handleLocalUiHttp(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const url = new URL(req.url || "/", "http://127.0.0.1");
 
@@ -542,6 +772,12 @@ export class MeshServer {
     if (req.method === "GET" && url.pathname === "/api/mesh-status") {
       const payload = await this.buildAggregatedUiStatus();
       sendJson(res, 200, payload);
+      return;
+    }
+
+    if (req.method === "POST" && url.pathname === "/api/reconcile-auto-mesh") {
+      const outcomes = await this.reconcileAutoMeshNow();
+      sendJson(res, 200, { ok: true, outcomes });
       return;
     }
 

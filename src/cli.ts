@@ -11,6 +11,15 @@ import {
   pairOverSsh,
   pairWithRemoteCode,
 } from "./cli-ops/pair.js";
+import {
+  getServiceStatus,
+  installService,
+  restartService,
+  startService,
+  stopService,
+  uninstallService,
+} from "./cli-ops/service.js";
+import { runUp } from "./cli-ops/up.js";
 import { getAgyMeshPaths } from "./config/paths.js";
 import { loadNodeConfig } from "./config/store.js";
 import { MeshServer } from "./mesh-server/index.js";
@@ -25,6 +34,14 @@ function printHelp(): void {
 
 Usage:
   agy-mesh <command> [options]
+
+Quick Start (Zero-Key Full-Mesh Auto-Join):
+  up     [--name <id>] [--port <n>] [--no-service]
+      One-command setup: auto-init, install/start persistent logon service, and auto-pair with all same-owner Tailscale peers
+
+Service Management (Windows Session 1 Scheduled Task / Linux systemd --user):
+  service <install|start|stop|restart|status|uninstall>
+      Manage persistent auto-start background agy-mesh serve
 
 Setup & Discovery:
   doctor [--port <n>] [--capture-test]
@@ -90,6 +107,106 @@ async function main(): Promise<void> {
   if (cmd === "version" || cmd === "-v" || cmd === "--version") {
     console.log(`agy-mesh v${VERSION}`);
     return;
+  }
+
+  if (cmd === "up") {
+    const nodeId = getFlagValue(args, "--name");
+    const portStr = getFlagValue(args, "--port");
+    const bindHost = getFlagValue(args, "--bind");
+    const agyPath = getFlagValue(args, "--agy");
+    const noService = args.includes("--no-service");
+
+    const res = await runUp({
+      nodeId,
+      port: portStr ? Number.parseInt(portStr, 10) : undefined,
+      bindHost,
+      agyPath,
+      noService,
+      cliScriptPath: path.resolve(THIS_CLI_PATH),
+    });
+
+    console.log(`[agy-mesh] Node "${res.config.nodeId}" is up (${res.config.bindHost}:${res.config.port})`);
+    console.log(`  Config   : ${res.configFile}${res.initializedNew ? " (newly created)" : ""}`);
+    console.log(`  AutoJoin : enabled (same-Tailscale-owner zero-key mesh)`);
+    if (res.firewall.status === "created" || res.firewall.status === "ok") {
+      console.log(`  Firewall : ${res.firewall.detail}`);
+    } else if (res.firewall.status === "needs_admin") {
+      console.log(`  Firewall : [WARN] ${res.firewall.detail}`);
+      if (res.firewall.hintCommand) {
+        console.log(`             Run in elevated PowerShell: ${res.firewall.hintCommand}`);
+      }
+    }
+    if (res.serviceDetail) {
+      console.log(`  Service  : ${res.serviceDetail} (${res.serviceHealthy ? "HEALTHY" : "STARTING"})`);
+    }
+
+    const newlyPaired = res.reconcileOutcomes.filter((o) => o.status === "paired");
+    if (newlyPaired.length > 0) {
+      console.log("");
+      for (const p of newlyPaired) {
+        console.log(`  [AUTO-JOINED] "${p.peerNodeId}" (${p.targetUrl})`);
+      }
+    } else if (res.config.peers.length === 0) {
+      console.log("");
+      console.log("  No other agy-mesh nodes found online yet. Staying discoverable (autoJoin=true).");
+      console.log("  Run \"agy-mesh up\" on any other machine in your Tailnet to auto-connect.");
+    }
+
+    console.log("");
+    console.log(res.statusTable);
+    return;
+  }
+
+  if (cmd === "service") {
+    const action = args[1];
+    const ctx = { cliScriptPath: path.resolve(THIS_CLI_PATH) };
+
+    if (action === "install") {
+      const r = await installService(ctx);
+      console.log(r.detail);
+      console.log(`  Log file: ${r.logFile}`);
+      return;
+    }
+    if (action === "start") {
+      const r = await startService(ctx);
+      console.log(`Service started (${r.healthy ? "HEALTHY" : "UNHEALTHY"})${r.endpoint ? ` -> ${r.endpoint}` : ""}`);
+      if (!r.healthy) {
+        process.exitCode = 1;
+      }
+      return;
+    }
+    if (action === "stop") {
+      await stopService(ctx);
+      console.log("Service stopped.");
+      return;
+    }
+    if (action === "restart") {
+      const r = await restartService(ctx);
+      console.log(`Service restarted (${r.healthy ? "HEALTHY" : "UNHEALTHY"})${r.endpoint ? ` -> ${r.endpoint}` : ""}`);
+      if (!r.healthy) {
+        process.exitCode = 1;
+      }
+      return;
+    }
+    if (action === "uninstall") {
+      const msg = await uninstallService(ctx);
+      console.log(msg);
+      return;
+    }
+    if (action === "status" || !action) {
+      const st = await getServiceStatus(ctx);
+      console.log(`Platform : ${st.platform}`);
+      console.log(`Installed: ${st.installed}`);
+      console.log(`Running  : ${st.running}`);
+      console.log(`Healthy  : ${st.healthy}`);
+      if (st.pid !== undefined) {
+        console.log(`PID      : ${st.pid}${st.sessionId !== undefined ? ` (Session ${st.sessionId})` : ""}`);
+      }
+      console.log(`Log file : ${st.logFile}`);
+      console.log(`Detail   : ${st.detail}`);
+      return;
+    }
+    throw new Error('Usage: agy-mesh service <install|start|stop|restart|status|uninstall>');
   }
 
   if (cmd === "doctor") {

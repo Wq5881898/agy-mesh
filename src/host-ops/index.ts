@@ -502,7 +502,9 @@ export class HostOps {
   hostEdit(callerNodeId: string, params: HostEditParams): HostEditResult {
     const started = Date.now();
     try {
-      this.guard.assertWriteLease(params.workspaceId, callerNodeId);
+      // Acquire/renew a 60s sliding single-writer lease per canonical workspace to prevent
+      // concurrent multi-peer edits from silently clobbering each other's files.
+      this.guard.acquireWriteLease(params.workspaceId, callerNodeId, 60_000);
       const resolved = this.guard.resolvePath(params.workspaceId, params.relativePath, {
         mustExist: params.mode === "replace",
       });
@@ -542,7 +544,7 @@ export class HostOps {
         }
       }
 
-      const tmpPath = `${resolved.absolutePath}.agymesh.tmp.${process.pid}`;
+      const tmpPath = `${resolved.absolutePath}.agymesh.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}`;
       fs.writeFileSync(tmpPath, nextContent, "utf8");
       fs.renameSync(tmpPath, resolved.absolutePath);
 

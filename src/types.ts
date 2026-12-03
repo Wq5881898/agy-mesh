@@ -73,6 +73,8 @@ export interface NodeConfig {
   allowAnyWorkspace?: boolean;
   /** Test/trusted-machine opt-in: auto-approve (allow_once) every ACP permission prompt, including local shell commands. Default false. */
   autoApproveAllPermissions?: boolean;
+  /** Enable zero-key same-Tailscale-owner automatic mesh discovery and bidirectional pairing (/pair/auto-join). Default false; enabled by `agy-mesh up`. */
+  autoJoin?: boolean;
   /** Default access level applied to ad-hoc directory paths when allowAnyWorkspace is true (defaults to "readwrite"). */
   defaultOpenWorkspaceAccess?: WorkspaceAccess;
   workspaces: WorkspaceDefinition[];

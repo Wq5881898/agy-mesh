@@ -63,6 +63,7 @@ export const NodeConfigSchema = z.object({
     .default(LIMITS.DEFAULT_WATCHDOG_IDLE_SECONDS),
   allowAnyWorkspace: z.boolean().optional(),
   autoApproveAllPermissions: z.boolean().optional(),
+  autoJoin: z.boolean().optional(),
   defaultOpenWorkspaceAccess: z.enum(["readonly", "verify", "readwrite"]).optional(),
   workspaces: z.array(WorkspaceSchema).default([]),
   peers: z.array(PeerSchema).default([]),

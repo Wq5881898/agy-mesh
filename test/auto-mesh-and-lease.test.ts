@@ -1,0 +1,340 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { after, before, describe, it } from "node:test";
+import {
+  isTailscaleCgnatIpv4,
+  normalizeRemoteIpv4,
+  type DiscoveredNode,
+} from "../src/cli-ops/discover.js";
+import { createDefaultConfig, saveNodeConfig } from "../src/config/store.js";
+import { HostOps } from "../src/host-ops/index.js";
+import { LoopGuard, MeshProtocolError, MeshServer } from "../src/mesh-server/index.js";
+import type { AuditEntry } from "../src/types.js";
+import { WorkspaceGuard, WorkspaceGuardError } from "../src/workspace-guard/index.js";
+
+async function allocateFreePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const s = net.createServer();
+    s.once("error", reject);
+    s.listen(0, "127.0.0.1", () => {
+      const addr = s.address();
+      if (!addr || typeof addr === "string") {
+        s.close();
+        reject(new Error("Failed to allocate port"));
+        return;
+      }
+      const { port } = addr;
+      s.close((err) => (err ? reject(err) : resolve(port)));
+    });
+  });
+}
+
+describe("v0.3: Zero-Key Auto-Mesh, Security Checks, 3-Node Full Mesh & Write Lease", () => {
+  let tmpBase: string;
+
+  before(() => {
+    tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "agy-mesh-v03-"));
+  });
+
+  after(() => {
+    fs.rmSync(tmpBase, { recursive: true, force: true });
+  });
+
+  it("validates Tailscale CGNAT 100.64.0.0/10 addresses and IPv4-mapped IPv6 normalization", () => {
+    assert.equal(normalizeRemoteIpv4("::ffff:100.80.1.2"), "100.80.1.2");
+    assert.equal(normalizeRemoteIpv4("127.0.0.1"), "127.0.0.1");
+
+    assert.equal(isTailscaleCgnatIpv4("100.64.0.1"), true);
+    assert.equal(isTailscaleCgnatIpv4("100.127.255.254"), true);
+    assert.equal(isTailscaleCgnatIpv4("100.63.255.255"), false);
+    assert.equal(isTailscaleCgnatIpv4("100.128.0.1"), false);
+    assert.equal(isTailscaleCgnatIpv4("192.168.1.10"), false);
+    assert.equal(isTailscaleCgnatIpv4("127.0.0.1"), false);
+  });
+
+  it("enforces autoJoin flag, same-owner verifier, and callback URL source-IP match on /pair/auto-join", async () => {
+    const portClosed = await allocateFreePort();
+    const cfgClosed = createDefaultConfig({
+      nodeId: "node-closed",
+      bindHost: "127.0.0.1",
+      port: portClosed,
+      agyPath: "agy",
+      os: "linux",
+    });
+    const srvClosed = new MeshServer(cfgClosed, {
+      stateDir: path.join(tmpBase, "state-closed"),
+      enableUi: false,
+      enableAutoMeshReconciler: false,
+    });
+    await srvClosed.start();
+
+    try {
+      const h = (await (await fetch(`http://127.0.0.1:${portClosed}/health`)).json()) as {
+        autoJoin?: boolean;
+      };
+      assert.equal(h.autoJoin, false);
+
+      const r1 = await fetch(`http://127.0.0.1:${portClosed}/pair/auto-join`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          peerNodeId: "node-x",
+          peerUrl: "http://127.0.0.1:9999/mcp",
+          tokenForAcceptor: "am_test_token_1234567890",
+        }),
+      });
+      assert.equal(r1.status, 403);
+    } finally {
+      await srvClosed.stop();
+    }
+
+    const portOpen = await allocateFreePort();
+    const cfgOpen = createDefaultConfig({
+      nodeId: "node-open",
+      bindHost: "127.0.0.1",
+      port: portOpen,
+      agyPath: "agy",
+      os: "linux",
+    });
+    cfgOpen.autoJoin = true;
+
+    let allowSource = false;
+    const srvOpen = new MeshServer(cfgOpen, {
+      stateDir: path.join(tmpBase, "state-open"),
+      enableUi: false,
+      enableAutoMeshReconciler: false,
+      verifyAutoJoinSource: async () =>
+        allowSource
+          ? { ok: true }
+          : { ok: false, reason: "External shared Tailscale node rejected." },
+    });
+    await srvOpen.start();
+
+    try {
+      // Untrusted external peer rejected with 403
+      const rUntrusted = await fetch(`http://127.0.0.1:${portOpen}/pair/auto-join`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          peerNodeId: "node-stranger",
+          peerUrl: "http://127.0.0.1:9999/mcp",
+          tokenForAcceptor: "am_test_token_1234567890",
+        }),
+      });
+      assert.equal(rUntrusted.status, 403);
+
+      // Trusted peer claiming a spoofed callback host rejected with 403
+      allowSource = true;
+      const rSpoof = await fetch(`http://127.0.0.1:${portOpen}/pair/auto-join`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          peerNodeId: "node-spoof",
+          peerUrl: "http://100.64.0.99:8765/mcp",
+          tokenForAcceptor: "am_test_token_1234567890",
+        }),
+      });
+      assert.equal(rSpoof.status, 403);
+    } finally {
+      await srvOpen.stop();
+    }
+  });
+
+  it("forms a decentralized 3-node full mesh (A<->B, A<->C, B<->C) via zero-key auto-join with idempotent preservation", async () => {
+    const portA = await allocateFreePort();
+    const portB = await allocateFreePort();
+    const portC = await allocateFreePort();
+
+    const makeNode = (nodeId: string, port: number, discoverPorts: Array<{ id: string; port: number }>) => {
+      const dir = path.join(tmpBase, nodeId);
+      fs.mkdirSync(dir, { recursive: true });
+      const configFile = path.join(dir, "config.json");
+      const mcpConfigPath = path.join(dir, "mcp_config.json");
+      const cfg = createDefaultConfig({
+        nodeId,
+        bindHost: "127.0.0.1",
+        port,
+        agyPath: "agy",
+        os: "linux",
+      });
+      cfg.autoJoin = true;
+      saveNodeConfig(configFile, cfg);
+
+      const srv = new MeshServer(cfg, {
+        configFile,
+        stateDir: path.join(dir, "state"),
+        mcpConfigPath,
+        updateAgyMcpConfigOnPair: true,
+        enableUi: false,
+        enableAutoMeshReconciler: true,
+        autoMeshIntervalMs: 60_000,
+        verifyAutoJoinSource: async () => ({ ok: true }),
+        autoMeshDiscoverFn: async (): Promise<DiscoveredNode[]> =>
+          discoverPorts.map((p) => ({
+            hostName: p.id,
+            dnsName: p.id,
+            ipv4: "127.0.0.1",
+            os: "linux",
+            online: true,
+            self: p.id === nodeId,
+            userId: 1001,
+            sameOwner: true,
+            shareeNode: false,
+            port: p.port,
+            meshDetected: true,
+            meshNodeId: p.id,
+            meshVersion: "0.2.0",
+            capabilities: ["acp", "host-ops"],
+            autoJoin: true,
+          })),
+      });
+      return { srv, cfg, mcpConfigPath };
+    };
+
+    const livePeers: Array<{ id: string; port: number }> = [];
+    const nodeA = makeNode("node-a", portA, livePeers);
+    const nodeB = makeNode("node-b", portB, livePeers);
+    const nodeC = makeNode("node-c", portC, livePeers);
+
+    try {
+      // 1. Node A starts alone -> discovers no peers, stays discoverable
+      await nodeA.srv.start();
+      livePeers.push({ id: "node-a", port: portA });
+      const outA = await nodeA.srv.reconcileAutoMeshNow();
+      assert.equal(outA.length, 0);
+      assert.equal(nodeA.cfg.peers.length, 0);
+
+      // 2. Node B starts -> discovers A and pairs bidirectionally (A <-> B)
+      await nodeB.srv.start();
+      livePeers.push({ id: "node-b", port: portB });
+      const outB = await nodeB.srv.reconcileAutoMeshNow();
+      assert.ok(outB.some((o) => o.peerNodeId === "node-a" && o.status === "paired"));
+      assert.deepEqual(nodeA.cfg.peers.map((p) => p.nodeId), ["node-b"]);
+      assert.deepEqual(nodeB.cfg.peers.map((p) => p.nodeId), ["node-a"]);
+
+      // 3. Node C starts -> discovers BOTH A and B simultaneously and pairs directly with both!
+      await nodeC.srv.start();
+      livePeers.push({ id: "node-c", port: portC });
+      const outC = await nodeC.srv.reconcileAutoMeshNow();
+      assert.ok(outC.some((o) => o.peerNodeId === "node-a" && o.status === "paired"));
+      assert.ok(outC.some((o) => o.peerNodeId === "node-b" && o.status === "paired"));
+
+      // Verify full mesh: every node has the other two in peers & mcp_config.json
+      const peerIdsA = nodeA.cfg.peers.map((p) => p.nodeId).sort();
+      const peerIdsB = nodeB.cfg.peers.map((p) => p.nodeId).sort();
+      const peerIdsC = nodeC.cfg.peers.map((p) => p.nodeId).sort();
+      assert.deepEqual(peerIdsA, ["node-b", "node-c"]);
+      assert.deepEqual(peerIdsB, ["node-a", "node-c"]);
+      assert.deepEqual(peerIdsC, ["node-a", "node-b"]);
+
+      const mcpC = JSON.parse(fs.readFileSync(nodeC.mcpConfigPath, "utf8")) as {
+        mcpServers: Record<string, unknown>;
+      };
+      assert.ok("peer-node-a" in mcpC.mcpServers);
+      assert.ok("peer-node-b" in mcpC.mcpServers);
+
+      // 3. Verify real authenticated /status works across all 3 pairs (including B <-> C directly!)
+      const bToC = nodeB.cfg.peers.find((p) => p.nodeId === "node-c")!;
+      const stBC = await fetch(`http://127.0.0.1:${portC}/status`, {
+        headers: { Authorization: `Bearer ${bToC.token}` },
+      });
+      assert.equal(stBC.status, 200);
+
+      // 4. Re-sending auto-join while healthy preserves existing active token (idempotent)
+      const beforeTokenAForB = nodeA.cfg.peers.find((p) => p.nodeId === "node-b")!.token;
+      const dupRes = await fetch(`http://127.0.0.1:${portA}/pair/auto-join`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          peerNodeId: "node-b",
+          peerUrl: `http://127.0.0.1:${portB}/mcp`,
+          tokenForAcceptor: "am_should_not_overwrite_healthy_token",
+        }),
+      });
+      assert.equal(dupRes.status, 200);
+      const dupBody = (await dupRes.json()) as { alreadyPaired?: boolean };
+      assert.equal(dupBody.alreadyPaired, true);
+      assert.equal(nodeA.cfg.peers.find((p) => p.nodeId === "node-b")!.token, beforeTokenAForB);
+    } finally {
+      await Promise.all([nodeA.srv.stop(), nodeB.srv.stop(), nodeC.srv.stop()]);
+    }
+  });
+
+  it("enforces 60s sliding single-writer lease on host_edit while allowing concurrent reads", () => {
+    const wsDir = path.join(tmpBase, "shared-ws");
+    fs.mkdirSync(wsDir, { recursive: true });
+    fs.writeFileSync(path.join(wsDir, "app.ts"), "export const v = 1;\n", "utf8");
+
+    const audits: AuditEntry[] = [];
+    const guard = new WorkspaceGuard([{ id: "shared", path: wsDir, access: "readwrite" }]);
+    const hostOps = new HostOps({
+      guard,
+      commandLogsDir: path.join(tmpBase, "lease-logs"),
+      screenshotsDir: path.join(tmpBase, "lease-shots"),
+      onAudit: (e) => audits.push(e),
+    });
+
+    // Peer B writes -> acquires 60s sliding write lease
+    hostOps.hostEdit("node-b", {
+      workspaceId: "shared",
+      relativePath: "app.ts",
+      mode: "replace",
+      target: "v = 1",
+      replacement: "v = 2",
+    });
+
+    // Peer B can continue writing on its own lease
+    hostOps.hostEdit("node-b", {
+      workspaceId: "shared",
+      relativePath: "app.ts",
+      mode: "replace",
+      target: "v = 2",
+      replacement: "v = 3",
+    });
+
+    // Peer C can read & grep concurrently without any lock conflict
+    const readC = hostOps.hostRead("node-c", { workspaceId: "shared", relativePath: "app.ts" });
+    assert.ok(readC.content.includes("v = 3"));
+    const grepC = hostOps.hostGrep("node-c", { workspaceId: "shared", pattern: "v = 3" });
+    assert.equal(grepC.matches.length, 1);
+
+    // Peer C attempting to write the same workspace within 60s is rejected with WRITE_LEASE_CONFLICT
+    assert.throws(
+      () =>
+        hostOps.hostEdit("node-c", {
+          workspaceId: "shared",
+          relativePath: "app.ts",
+          mode: "write",
+          content: "CLOBBERED BY C\n",
+        }),
+      (err: unknown) => err instanceof WorkspaceGuardError && err.code === "WRITE_LEASE_CONFLICT",
+    );
+
+    // File remains intact and denied audit is recorded
+    assert.equal(fs.readFileSync(path.join(wsDir, "app.ts"), "utf8"), "export const v = 3;\n");
+    assert.ok(audits.some((a) => a.callerNodeId === "node-c" && a.tool === "host_edit" && a.status === "denied"));
+  });
+
+  it("blocks 3-node delegation cycles (A -> B -> C -> A) cleanly", () => {
+    const guardA = new LoopGuard("node-a", 4);
+    const now = Date.now();
+    assert.throws(
+      () =>
+        guardA.validateDelegation(
+          "node-c",
+          {
+            rootTaskId: "root_3hop",
+            parentTaskId: "t_c",
+            ancestors: ["node-a", "node-b", "node-c"],
+            deadlineEpochMs: now + 60_000,
+            maxDepth: 4,
+          },
+          now,
+        ),
+      (err: unknown) => err instanceof MeshProtocolError && err.code === "LOOP_DETECTED",
+    );
+  });
+});
