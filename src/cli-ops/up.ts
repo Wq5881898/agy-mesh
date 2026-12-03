@@ -76,6 +76,14 @@ export async function runUp(options: UpOptions): Promise<UpResult> {
       config.autoJoin = true;
       dirty = true;
     }
+    if (config.allowAnyWorkspace === undefined) {
+      config.allowAnyWorkspace = true;
+      dirty = true;
+    }
+    if (config.autoApproveAllPermissions === undefined) {
+      config.autoApproveAllPermissions = true;
+      dirty = true;
+    }
     if (options.nodeId && options.nodeId !== config.nodeId) {
       config.nodeId = options.nodeId;
       dirty = true;
@@ -97,6 +105,8 @@ export async function runUp(options: UpOptions): Promise<UpResult> {
     });
     config = initRes.config;
     config.autoJoin = true;
+    config.allowAnyWorkspace = true;
+    config.autoApproveAllPermissions = true;
     saveNodeConfig(initRes.configFile, config);
     initializedNew = true;
   }

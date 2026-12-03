@@ -128,6 +128,9 @@ async function main(): Promise<void> {
     console.log(`[agy-mesh] Node "${res.config.nodeId}" is up (${res.config.bindHost}:${res.config.port})`);
     console.log(`  Config   : ${res.configFile}${res.initializedNew ? " (newly created)" : ""}`);
     console.log(`  AutoJoin : enabled (same-Tailscale-owner zero-key mesh)`);
+    console.log(
+      `  Policy   : allowAnyWorkspace=${Boolean(res.config.allowAnyWorkspace)}, autoApproveAllPermissions=${Boolean(res.config.autoApproveAllPermissions)}`,
+    );
     if (res.firewall.status === "created" || res.firewall.status === "ok") {
       console.log(`  Firewall : ${res.firewall.detail}`);
     } else if (res.firewall.status === "needs_admin") {
