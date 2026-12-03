@@ -26,7 +26,7 @@ export interface PeerCliContextArgs {
  * so no custom `open` wrapper command is ever required.
  */
 export function buildOutboundCallChain(args: PeerCliContextArgs, nowMs = Date.now()): CallChainContext {
-  const defaultDeadline = nowMs + (args.defaultTimeoutSeconds ?? 900) * 1000;
+  const defaultDeadline = nowMs + (args.defaultTimeoutSeconds ?? 3600) * 1000;
 
   if (!args.rootTaskId) {
     return {
@@ -258,9 +258,12 @@ export async function startPeerStdioProxy(options: PeerProxyOptions): Promise<vo
       },
     },
     async (args) => {
+      const requestedTimeoutSec =
+        args.timeout_seconds ?? options.chainArgs.defaultTimeoutSeconds ?? 3600;
       const chain = buildOutboundCallChain({
         selfNodeId: options.selfNodeId,
         ...options.chainArgs,
+        defaultTimeoutSeconds: requestedTimeoutSec,
       });
       const encodedAttachments = args.attachments
         ? loadLocalAttachments(args.attachments)

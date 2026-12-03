@@ -54,7 +54,7 @@ export const NodeConfigSchema = z.object({
   capabilities: z.array(z.string()).default([]),
   maxTaskSlots: z.number().int().min(1).max(8).default(1),
   maxDelegationDepth: z.number().int().min(1).max(8).default(3),
-  defaultTaskTimeoutSeconds: z.number().int().min(30).max(7200).default(900),
+  defaultTaskTimeoutSeconds: z.number().int().min(30).max(7200).default(3600),
   watchdogIdleSeconds: z
     .number()
     .int()
@@ -163,7 +163,7 @@ export function createDefaultConfig(params: {
     capabilities,
     maxTaskSlots: 1,
     maxDelegationDepth: 3,
-    defaultTaskTimeoutSeconds: 900,
+    defaultTaskTimeoutSeconds: 3600,
     watchdogIdleSeconds: LIMITS.DEFAULT_WATCHDOG_IDLE_SECONDS,
     workspaces: params.workspaces ?? [],
     peers: [],

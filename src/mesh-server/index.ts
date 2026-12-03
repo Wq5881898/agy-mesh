@@ -1089,7 +1089,7 @@ export class MeshServer {
     const nowMs = Date.now();
     const timeoutSec = Math.min(
       args.timeout_seconds ?? this.config.defaultTaskTimeoutSeconds,
-      this.config.defaultTaskTimeoutSeconds,
+      7200,
     );
 
     const incomingChain: CallChainContext = args.call_chain ?? {
@@ -1102,6 +1102,14 @@ export class MeshServer {
     let nextChain: CallChainContext;
     try {
       nextChain = this.loopGuard.validateDelegation(callerNodeId, incomingChain, nowMs);
+      // For a root delegation (not a nested sub-hop), allow this node's configured timeout budget
+      // even if an already-open caller window's peer-client still held an older shorter default.
+      if (!incomingChain.parentTaskId) {
+        const desiredDeadline = nowMs + timeoutSec * 1000;
+        if (desiredDeadline > nextChain.deadlineEpochMs) {
+          nextChain = { ...nextChain, deadlineEpochMs: desiredDeadline };
+        }
+      }
     } catch (err: unknown) {
       return {
         error: err instanceof MeshProtocolError ? err.code.toLowerCase() : "loop_error",
@@ -1249,9 +1257,7 @@ export class MeshServer {
             } else if (cur.toolEvents.length < 200) {
               cur.toolEvents.push(ev.summary);
             }
-            if (!cur.summary.startsWith("Generating response")) {
-              cur.summary = `Running in official agy ACP (${cur.toolEvents.length} tool calls; latest: ${ev.summary})`;
-            }
+            cur.summary = `Running in official agy ACP (${cur.toolEvents.length} tool calls; latest: ${ev.summary})`;
           } else if (ev.kind === "text" && ev.totalTextChars) {
             cur.summary = `Generating response (${ev.totalTextChars} chars, ${cur.toolEvents.length} tool calls)...`;
           }

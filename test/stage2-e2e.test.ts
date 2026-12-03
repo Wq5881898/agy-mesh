@@ -113,6 +113,22 @@ function createMockAcpAgent(
       }
 
       if (behavior === "hang" || behavior === "slow_cancel") {
+        await ctx.client.notify(acp.methods.client.session.update, {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "tool_call",
+            toolCallId: "tc_step1",
+            title: "Run mcp_peer-node_host_run_command",
+            status: "completed",
+          },
+        });
+        await ctx.client.notify(acp.methods.client.session.update, {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "PARTIAL_PROGRESS_CHECKPOINT" },
+          },
+        });
         await new Promise((r) => setTimeout(r, 1500));
         return { stopReason: "cancelled" };
       }
@@ -246,6 +262,24 @@ describe("Stage 2: ACP Runner & Error Classification", () => {
     await handle.cancel("User requested cancel");
     const out = await handle.promise;
     assert.equal(out.status, "cancelled");
+    assert.ok(out.summary.includes("PARTIAL_PROGRESS_CHECKPOINT"));
+    assert.ok(out.summary.includes("Completed 1 tool call(s)"));
+  });
+
+  it("preserves partial output and tool progress when total timeout expires", async () => {
+    const runner = new AcpRunner({ agyPath: "agy" });
+    const out = await runner.run({
+      taskId: "t_timeout_partial",
+      cwd: process.cwd(),
+      prompt: "Long run",
+      mode: "accept-edits",
+      timeoutSeconds: 0.25,
+      inProcessAgent: createMockAcpAgent("hang"),
+    });
+    assert.equal(out.status, "timed_out");
+    assert.equal(out.errorCategory, "timeout");
+    assert.ok(out.summary.includes("PARTIAL_PROGRESS_CHECKPOINT"));
+    assert.ok(out.summary.includes("Run mcp_peer-node_host_run_command (completed)"));
   });
 });
 

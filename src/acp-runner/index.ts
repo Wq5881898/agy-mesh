@@ -573,6 +573,16 @@ export class AcpRunner {
 
         const textOut = answerChunks.join("").trim();
         const stderrTail = stderrRing.toString().trim() || undefined;
+        const formatPartialSummary = (reason: string): string => {
+          const parts: string[] = [reason];
+          if (toolEvents.length > 0) {
+            parts.push(`Completed ${toolEvents.length} tool call(s); latest: ${toolEvents.slice(-5).join(" | ")}`);
+          }
+          if (textOut) {
+            parts.push(`Partial output before stop:\n\n${textOut}`);
+          }
+          return parts.join("\n\n");
+        };
 
         if (needsApprovalReason) {
           return {
@@ -591,7 +601,7 @@ export class AcpRunner {
           return {
             taskId: request.taskId,
             status: "timed_out",
-            summary: timedOutReason,
+            summary: formatPartialSummary(timedOutReason),
             stopReason: promptRes.stopReason,
             errorCategory: "timeout",
             toolEvents,
@@ -604,7 +614,7 @@ export class AcpRunner {
           return {
             taskId: request.taskId,
             status: "cancelled",
-            summary: textOut || "Task cancelled.",
+            summary: textOut ? formatPartialSummary("Task cancelled.") : "Task cancelled.",
             stopReason: promptRes.stopReason,
             toolEvents,
             stderrTail,
@@ -637,6 +647,17 @@ export class AcpRunner {
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : String(err);
         const stderrTail = stderrRing.toString().trim() || undefined;
+        const partialText = answerChunks.join("").trim();
+        const formatCatchSummary = (reason: string): string => {
+          const parts: string[] = [reason];
+          if (toolEvents.length > 0) {
+            parts.push(`Completed ${toolEvents.length} tool call(s); latest: ${toolEvents.slice(-5).join(" | ")}`);
+          }
+          if (partialText) {
+            parts.push(`Partial output before stop:\n\n${partialText}`);
+          }
+          return parts.join("\n\n");
+        };
 
         if (needsApprovalReason) {
           return {
@@ -653,7 +674,7 @@ export class AcpRunner {
           return {
             taskId: request.taskId,
             status: "timed_out",
-            summary: timedOutReason,
+            summary: formatCatchSummary(timedOutReason),
             errorCategory: "timeout",
             toolEvents,
             stderrTail,
@@ -664,7 +685,7 @@ export class AcpRunner {
           return {
             taskId: request.taskId,
             status: "cancelled",
-            summary: "Task cancelled.",
+            summary: partialText ? formatCatchSummary("Task cancelled.") : "Task cancelled.",
             toolEvents,
             stderrTail,
             sessionId: activeSessionId,
