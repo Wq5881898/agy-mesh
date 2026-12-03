@@ -19,7 +19,7 @@ export interface NodeStatusSnapshot {
 async function fetchStatus(
   url: string,
   token: string | undefined,
-  timeoutMs = 2000,
+  timeoutMs = 5000,
 ): Promise<{
   ok: boolean;
   data?: {
@@ -74,7 +74,7 @@ export async function collectMeshStatus(configDir?: string): Promise<NodeStatusS
   // 1. Self node via localhost UI API (no token needed on loopback) or /health fallback
   const isLoopback = config.bindHost === "127.0.0.1" || config.bindHost === "localhost";
   const uiPort = isLoopback ? config.port : (config.uiPort ?? config.port + 1);
-  const localUiRes = await fetchStatus(`http://127.0.0.1:${uiPort}/api/mesh-status`, undefined, 1200);
+  const localUiRes = await fetchStatus(`http://127.0.0.1:${uiPort}/api/mesh-status`, undefined, 4500);
   if (localUiRes.ok && localUiRes.data) {
     const localBody = localUiRes.data as unknown as {
       nodes?: Array<{ self?: boolean; activeTasks?: number; maxSlots?: number; os?: string }>;
@@ -114,7 +114,7 @@ export async function collectMeshStatus(configDir?: string): Promise<NodeStatusS
   const peerSnaps = await Promise.all(
     config.peers.map(async (peer): Promise<NodeStatusSnapshot> => {
       const statusUrl = peer.url.replace(/\/mcp\/?$/, "/status");
-      const res = await fetchStatus(statusUrl, peer.token, 2000);
+      const res = await fetchStatus(statusUrl, peer.token, 5000);
       if (!res.ok || !res.data) {
         return {
           nodeId: peer.nodeId,

@@ -587,7 +587,13 @@ export class MeshServer {
       maxSlots: this.config.maxTaskSlots,
       activeTasks: active.length,
       workspaces: this.guard.listWorkspaces().map((w) => ({ id: w.id, access: w.access })),
-      tasks: this.taskStore.listTasks(25),
+      tasks: this.taskStore.listTasks(25).map((t) => ({
+        ...t,
+        summaryLength: t.summary.length,
+        summary: t.summary.length > 400 ? `${t.summary.slice(0, 400)}...` : t.summary,
+        toolEventsTotal: t.toolEvents.length,
+        toolEvents: t.toolEvents.slice(-20),
+      })),
       audits: this.taskStore.listAudits(40),
     };
   }
@@ -609,7 +615,7 @@ export class MeshServer {
       this.config.peers.map(async (peer) => {
         const statusUrl = peer.url.replace(/\/mcp\/?$/, "/status");
         const ctrl = new AbortController();
-        const timer = setTimeout(() => ctrl.abort(), 1500);
+        const timer = setTimeout(() => ctrl.abort(), 4000);
         try {
           const r = await fetch(statusUrl, {
             headers: { Authorization: `Bearer ${peer.token}` },
@@ -1200,7 +1206,9 @@ export class MeshServer {
       }
     }
 
-    const fullPromptParts: string[] = [];
+    const fullPromptParts: string[] = [
+      `[Remote Output Rule] You are running as a remote delegated agent for node "${callerNodeId}". The caller is on another machine and CANNOT open local artifact files in your "~/.gemini/.../brain/" directory. Always include your complete report, analysis, and conclusions directly inline in your final response text (or write them to the caller's workspace via host_edit if requested); never hide the main report inside a local artifact file.`,
+    ];
     if (args.grant_host_ops !== "none" && args.caller_workspace_id) {
       fullPromptParts.push(
         `[Delegation Context] You are assisting node "${callerNodeId}" on workspace "${args.caller_workspace_id}" (access: ${args.grant_host_ops}). Use the peer-${callerNodeId} host_* tools on "${callerNodeId}". Prefer host_grep to locate symbols/patterns before reading targeted line ranges with host_read.`,
@@ -1257,7 +1265,7 @@ export class MeshServer {
 
     void handle.promise.then((outcome) => {
       this.activeHandles.delete(taskId);
-      let summary = outcome.summary;
+      let summary = inlineReferencedLocalBrainArtifacts(outcome.summary).summary;
       // Truncate overly large inline summary (>64 KiB) to artifact
       if (Buffer.byteLength(summary, "utf8") > LIMITS.INLINE_TEXT_MAX_BYTES) {
         const inboxDir =
@@ -1370,4 +1378,74 @@ function toolError(err: unknown) {
     },
     true,
   );
+}
+
+/**
+ * Defense-in-depth fallback: if a remote delegated agent still wrote its main report into
+ * its local Antigravity `.gemini/.../brain/.../*.md` artifact directory and only returned a
+ * `file:///` link, inline the referenced markdown/text artifact so the caller on another machine
+ * receives the actual report content.
+ */
+export function inlineReferencedLocalBrainArtifacts(summary: string): {
+  summary: string;
+  inlinedPaths: string[];
+} {
+  if (!summary || !summary.includes("file://")) {
+    return { summary, inlinedPaths: [] };
+  }
+
+  const matches = summary.matchAll(/file:\/\/\/([^\s)"'<>#]+?\.(?:md|markdown|txt))/gi);
+  const seen = new Set<string>();
+  const appendedBlocks: string[] = [];
+  const inlinedPaths: string[] = [];
+
+  for (const m of matches) {
+    const rawUriPath = m[1];
+    if (!rawUriPath) {
+      continue;
+    }
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(rawUriPath);
+    } catch {
+      decoded = rawUriPath;
+    }
+    // Windows drive path like C:/Users/... vs POSIX /home/...
+    const fsPath = /^[a-zA-Z]:[\\/]/.test(decoded) ? path.normalize(decoded) : path.normalize(`/${decoded}`);
+    const normKey = process.platform === "win32" ? fsPath.toLowerCase() : fsPath;
+    if (seen.has(normKey)) {
+      continue;
+    }
+    // Restrict strictly to Antigravity's own `.gemini/.../brain/...` artifact directory
+    if (!/[\\/]\.gemini[\\/].+[\\/]brain[\\/]/i.test(fsPath)) {
+      continue;
+    }
+    try {
+      if (!fs.existsSync(fsPath)) {
+        continue;
+      }
+      const stat = fs.statSync(fsPath);
+      if (!stat.isFile() || stat.size === 0 || stat.size > 256 * 1024) {
+        continue;
+      }
+      const content = fs.readFileSync(fsPath, "utf8").trim();
+      if (!content) {
+        continue;
+      }
+      seen.add(normKey);
+      inlinedPaths.push(fsPath);
+      appendedBlocks.push(`\n\n---\n### [Inlined Remote Artifact: ${path.basename(fsPath)}]\n\n${content}`);
+    } catch {
+      // non-fatal
+    }
+  }
+
+  if (appendedBlocks.length === 0) {
+    return { summary, inlinedPaths: [] };
+  }
+
+  return {
+    summary: `${summary}${appendedBlocks.join("")}`,
+    inlinedPaths,
+  };
 }

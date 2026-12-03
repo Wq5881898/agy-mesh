@@ -17,7 +17,7 @@ import {
 import { removePeerFromAgyMcpConfig, upsertPeerInAgyMcpConfig } from "../src/cli-ops/mcp-config.js";
 import { pairWithRemoteCode } from "../src/cli-ops/pair.js";
 import { createDefaultConfig, loadNodeConfig, saveNodeConfig } from "../src/config/store.js";
-import { MeshServer } from "../src/mesh-server/index.js";
+import { inlineReferencedLocalBrainArtifacts, MeshServer } from "../src/mesh-server/index.js";
 import { TaskStore } from "../src/mesh-server/task-store.js";
 
 function createMockAcpAgent(
@@ -596,5 +596,24 @@ describe("Stage 2: MeshServer Streamable HTTP, PIN Pairing, MCP Tools & UI", () 
     } finally {
       agent.destroy();
     }
+  });
+
+  it("inlines referenced local .gemini brain markdown artifacts while ignoring arbitrary files", () => {
+    const fakeBrainDir = path.join(tmpBase, ".gemini", "antigravity-cli", "brain", "conv-123");
+    fs.mkdirSync(fakeBrainDir, { recursive: true });
+    const reportPath = path.join(fakeBrainDir, "full_report.md");
+    fs.writeFileSync(reportPath, "# Complete Analysis\nKey finding: OK\n", "utf8");
+
+    const otherPath = path.join(tmpBase, "not_brain_secret.md");
+    fs.writeFileSync(otherPath, "SHOULD_NOT_BE_INLINED", "utf8");
+
+    const toFileUri = (p: string) => `file:///${p.replace(/\\/g, "/").replace(/^\/+/, "")}`;
+    const rawSummary = `Summary ready: [full_report.md](${toFileUri(reportPath)}) and [other](${toFileUri(otherPath)})`;
+
+    const res = inlineReferencedLocalBrainArtifacts(rawSummary);
+    assert.equal(res.inlinedPaths.length, 1);
+    assert.ok(res.summary.includes("# Complete Analysis"));
+    assert.ok(res.summary.includes("Key finding: OK"));
+    assert.ok(!res.summary.includes("SHOULD_NOT_BE_INLINED"));
   });
 });
