@@ -232,6 +232,7 @@ export class MeshServer {
 
   private meshHttpServer: http.Server | null = null;
   private uiHttpServer: http.Server | null = null;
+  private stopPromise: Promise<void> | null = null;
   private pairingWindow: PairingWindow | null = null;
 
   constructor(config: NodeConfig, options: MeshServerOptions = {}) {
@@ -330,23 +331,68 @@ export class MeshServer {
   }
 
   async stop(): Promise<void> {
-    for (const handle of this.activeHandles.values()) {
-      await handle.cancel("Server shutting down");
+    if (this.stopPromise) {
+      return this.stopPromise;
     }
-    this.activeHandles.clear();
 
-    const closeServer = (srv: http.Server | null): Promise<void> =>
-      new Promise((resolve) => {
-        if (!srv) {
-          resolve();
-          return;
-        }
-        srv.close(() => resolve());
-      });
+    const doStop = async (): Promise<void> => {
+      const handles = Array.from(this.activeHandles.values());
+      this.activeHandles.clear();
 
-    await Promise.all([closeServer(this.meshHttpServer), closeServer(this.uiHttpServer)]);
-    this.meshHttpServer = null;
-    this.uiHttpServer = null;
+      // Wake any pending long-poll `task_get` waiters immediately
+      this.taskStore.cancelAllWaiters();
+
+      if (handles.length > 0) {
+        await Promise.race([
+          Promise.allSettled(handles.map((handle) => handle.cancel("Server shutting down"))),
+          new Promise<void>((resolve) => {
+            const t = setTimeout(resolve, 3000);
+            t.unref();
+          }),
+        ]);
+      }
+
+      const meshSrv = this.meshHttpServer;
+      const uiSrv = this.uiHttpServer;
+      this.meshHttpServer = null;
+      this.uiHttpServer = null;
+
+      const closeServer = (srv: http.Server | null): Promise<void> =>
+        new Promise((resolve) => {
+          if (!srv) {
+            resolve();
+            return;
+          }
+          let settled = false;
+          const finish = (): void => {
+            if (settled) {
+              return;
+            }
+            settled = true;
+            clearTimeout(fallbackTimer);
+            resolve();
+          };
+          const fallbackTimer = setTimeout(finish, 2000);
+          fallbackTimer.unref();
+
+          try {
+            srv.close(() => finish());
+            srv.closeIdleConnections?.();
+            srv.closeAllConnections?.();
+          } catch {
+            finish();
+          }
+        });
+
+      await Promise.all([closeServer(meshSrv), closeServer(uiSrv)]);
+    };
+
+    this.stopPromise = doStop();
+    try {
+      await this.stopPromise;
+    } finally {
+      this.stopPromise = null;
+    }
   }
 
   private async handleMeshHttp(req: IncomingMessage, res: ServerResponse): Promise<void> {

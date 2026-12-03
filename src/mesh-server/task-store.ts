@@ -65,7 +65,7 @@ export class TaskStore {
   private readonly auditsFile: string;
   private readonly tasks = new Map<string, TaskRecord>();
   private readonly artifacts = new Map<string, ArtifactRecord>();
-  private readonly waiters = new Map<string, Set<() => void>>();
+  private readonly waiters = new Map<string, Set<(force?: boolean) => void>>();
   private readonly audits: AuditEntry[] = [];
   private readonly maxAudits = 500;
 
@@ -193,13 +193,14 @@ export class TaskStore {
         this.waiters.get(taskId)?.delete(onChange);
         resolve();
       };
-      const onChange = (): void => {
+      const onChange = (force = false): void => {
         const latest = this.tasks.get(taskId);
-        if (!latest || isTerminalTaskStatus(latest.status) || latest.status !== prevStatus) {
+        if (force || !latest || isTerminalTaskStatus(latest.status) || latest.status !== prevStatus) {
           finish();
         }
       };
       const timer = setTimeout(finish, clampedMs);
+      timer.unref();
       let set = this.waiters.get(taskId);
       if (!set) {
         set = new Set();
@@ -209,6 +210,15 @@ export class TaskStore {
     });
 
     return this.tasks.get(taskId);
+  }
+
+  cancelAllWaiters(): void {
+    for (const set of this.waiters.values()) {
+      for (const fn of Array.from(set)) {
+        fn(true);
+      }
+    }
+    this.waiters.clear();
   }
 
   private notifyWaiters(taskId: string): void {

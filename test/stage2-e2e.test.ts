@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import http from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -530,5 +531,70 @@ describe("Stage 2: MeshServer Streamable HTTP, PIN Pairing, MCP Tools & UI", () 
     const store2 = new TaskStore(dir);
     const recovered = store2.getTask("t_inflight");
     assert.equal(recovered?.status, "unknown");
+  });
+
+  it("stops promptly even with active HTTP Keep-Alive sockets, long-poll waiters, and concurrent stop() calls", async () => {
+    const shutdownStateDir = path.join(tmpBase, "shutdown-state");
+    const cfg = createDefaultConfig({
+      nodeId: "node-stop-test",
+      bindHost: "127.0.0.1",
+      port: 0,
+      agyPath: "agy",
+      os: "windows",
+      workspaces: [],
+    });
+    const srv = new MeshServer(cfg, {
+      stateDir: shutdownStateDir,
+      enableUi: false,
+    });
+    const addr = await srv.start();
+    const agent = new http.Agent({ keepAlive: true, keepAliveMsecs: 60_000 });
+
+    try {
+      // Open a persistent Keep-Alive socket to /health
+      await new Promise<void>((resolve, reject) => {
+        const req = http.get(
+          { hostname: "127.0.0.1", port: addr.port, path: "/health", agent },
+          (res) => {
+            res.resume();
+            res.once("end", () => resolve());
+          },
+        );
+        req.once("error", reject);
+      });
+
+      // Start a 60s long-poll waiter on a running task
+      srv.taskStore.createTask({
+        taskId: "t_shutdown_wait",
+        requestId: "req_shutdown_wait",
+        callerNodeId: "node-a",
+        nodeId: "node-stop-test",
+        workspaceId: "demo",
+        mode: "plan",
+        status: "running",
+        summary: "Running task during shutdown",
+        callChain: {
+          rootTaskId: "root_stop",
+          ancestors: ["node-a", "node-stop-test"],
+          deadlineEpochMs: Date.now() + 60_000,
+          maxDepth: 3,
+        },
+        toolEvents: [],
+        sideEffects: [],
+        artifacts: [],
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      });
+      const waitPromise = srv.taskStore.waitForUpdate("t_shutdown_wait", 60);
+
+      const t0 = Date.now();
+      await Promise.all([srv.stop(), srv.stop()]);
+      await waitPromise;
+      const elapsedMs = Date.now() - t0;
+
+      assert.ok(elapsedMs < 1500, `Expected prompt stop (<1500ms), took ${elapsedMs}ms`);
+    } finally {
+      agent.destroy();
+    }
   });
 });

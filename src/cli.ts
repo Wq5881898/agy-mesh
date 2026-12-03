@@ -161,13 +161,34 @@ async function main(): Promise<void> {
       console.log(`  Pairing PIN  : ${win.code} (valid for ${ttl}s)`);
     }
 
-    const shutdown = async (): Promise<void> => {
+    let shuttingDown = false;
+    const shutdown = (signal: NodeJS.Signals): void => {
+      if (shuttingDown) {
+        console.log(`\n[agy-mesh] Received second ${signal}; forcing immediate exit.`);
+        process.exit(130);
+      }
+      shuttingDown = true;
       console.log("\n[agy-mesh] Shutting down...");
-      await server.stop();
-      process.exit(0);
+      const forceTimer = setTimeout(() => {
+        console.error("[agy-mesh] Shutdown timed out; forcing exit.");
+        process.exit(0);
+      }, 5000);
+      forceTimer.unref();
+
+      void server
+        .stop()
+        .catch((err: unknown) => {
+          console.error(
+            `[agy-mesh] Error during shutdown: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        })
+        .finally(() => {
+          clearTimeout(forceTimer);
+          process.exit(0);
+        });
     };
-    process.on("SIGINT", () => void shutdown());
-    process.on("SIGTERM", () => void shutdown());
+    process.on("SIGINT", () => shutdown("SIGINT"));
+    process.on("SIGTERM", () => shutdown("SIGTERM"));
     return;
   }
 
