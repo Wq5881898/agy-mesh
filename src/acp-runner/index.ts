@@ -257,6 +257,8 @@ export interface AcpRunRequest {
   mode: OfficialAcpMode;
   timeoutSeconds: number;
   idleWatchdogSeconds?: number;
+  /** Extra grace seconds granted once when total timeout fires while agent is actively streaming final text (defaults to 30s when timeoutSeconds >= 10). */
+  writingGraceSeconds?: number;
   sandbox?: boolean;
   /** Only inject the peer MCP needed for this task (avoids ForceAllToolsEager #1530 eviction). */
   scopedMcpServers?: AcpScopedMcpServer[];
@@ -339,6 +341,9 @@ export class AcpRunner {
     const stderrRing = new StderrRingBuffer(32 * 1024);
     const answerChunks: string[] = [];
     let answerCharCount = 0;
+    let lastTextChunkAtMs = 0;
+    let lastToolEventAtMs = 0;
+    let graceTimer: NodeJS.Timeout | null = null;
     const toolEvents: string[] = [];
     const toolEventIdxByCallId = new Map<string, number>();
 
@@ -385,7 +390,25 @@ export class AcpRunner {
       void triggerCancel(timedOutReason);
     });
 
+    const writingGraceSeconds =
+      request.writingGraceSeconds ?? (request.timeoutSeconds >= 10 ? 30 : 0);
+
     const totalTimer = setTimeout(() => {
+      const now = Date.now();
+      const activelyWritingFinalText =
+        writingGraceSeconds > 0 &&
+        lastTextChunkAtMs > 0 &&
+        now - lastTextChunkAtMs <= 5000 &&
+        lastTextChunkAtMs >= lastToolEventAtMs;
+
+      if (activelyWritingFinalText) {
+        graceTimer = setTimeout(() => {
+          timedOutReason = `Task exceeded total timeout budget of ${request.timeoutSeconds}s (+${writingGraceSeconds}s writing grace).`;
+          void triggerCancel(timedOutReason);
+        }, writingGraceSeconds * 1000);
+        return;
+      }
+
       timedOutReason = `Task exceeded total timeout budget of ${request.timeoutSeconds}s.`;
       void triggerCancel(timedOutReason);
     }, request.timeoutSeconds * 1000);
@@ -436,6 +459,7 @@ export class AcpRunner {
             if (kind === "agent_message_chunk") {
               const content = (update as { content?: { type?: string; text?: string } }).content;
               if (content?.type === "text" && typeof content.text === "string") {
+                lastTextChunkAtMs = Date.now();
                 answerChunks.push(content.text);
                 answerCharCount += content.text.length;
                 request.onProgress?.({
@@ -445,6 +469,7 @@ export class AcpRunner {
                 });
               }
             } else if (kind === "tool_call" || kind === "tool_call_update") {
+              lastToolEventAtMs = Date.now();
               const toolCallId = (update as { toolCallId?: string }).toolCallId;
               const title =
                 (update as { title?: string; toolCallId?: string }).title ||
@@ -704,6 +729,9 @@ export class AcpRunner {
         };
       } finally {
         clearTimeout(totalTimer);
+        if (graceTimer) {
+          clearTimeout(graceTimer);
+        }
         watchdog.stop();
         await cleanupSubprocess();
       }

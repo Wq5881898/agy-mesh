@@ -21,7 +21,14 @@ import { inlineReferencedLocalBrainArtifacts, MeshServer } from "../src/mesh-ser
 import { TaskStore } from "../src/mesh-server/task-store.js";
 
 function createMockAcpAgent(
-  behavior: "ok" | "needs_approval" | "granted_mcp_tool" | "ungranted_mcp_tool" | "hang" | "slow_cancel",
+  behavior:
+    | "ok"
+    | "needs_approval"
+    | "granted_mcp_tool"
+    | "ungranted_mcp_tool"
+    | "hang"
+    | "slow_cancel"
+    | "finishing_text_near_timeout",
 ): acp.AgentApp {
   return acp
     .agent({ name: "mock-agy" })
@@ -108,6 +115,25 @@ function createMockAcpAgent(
             { optionId: "allow_once_id", name: "Allow once", kind: "allow_once" },
             { optionId: "reject_id", name: "Reject", kind: "reject_once" },
           ],
+        });
+        return { stopReason: "end_turn" };
+      }
+
+      if (behavior === "finishing_text_near_timeout") {
+        await ctx.client.notify(acp.methods.client.session.update, {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "Almost done writing final report..." },
+          },
+        });
+        await new Promise((r) => setTimeout(r, 260));
+        await ctx.client.notify(acp.methods.client.session.update, {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: " DONE." },
+          },
         });
         return { stopReason: "end_turn" };
       }
@@ -280,6 +306,21 @@ describe("Stage 2: ACP Runner & Error Classification", () => {
     assert.equal(out.errorCategory, "timeout");
     assert.ok(out.summary.includes("PARTIAL_PROGRESS_CHECKPOINT"));
     assert.ok(out.summary.includes("Run mcp_peer-node_host_run_command (completed)"));
+  });
+
+  it("grants writing grace period when total timeout fires while agent is actively streaming final text", async () => {
+    const runner = new AcpRunner({ agyPath: "agy" });
+    const out = await runner.run({
+      taskId: "t_writing_grace",
+      cwd: process.cwd(),
+      prompt: "Finish final words",
+      mode: "accept-edits",
+      timeoutSeconds: 0.12,
+      writingGraceSeconds: 0.6,
+      inProcessAgent: createMockAcpAgent("finishing_text_near_timeout"),
+    });
+    assert.equal(out.status, "completed");
+    assert.equal(out.summary, "Almost done writing final report... DONE.");
   });
 });
 
