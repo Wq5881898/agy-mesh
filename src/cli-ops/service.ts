@@ -109,22 +109,68 @@ export async function ensureWindowsTailscaleFirewall(port: number): Promise<Fire
   }
 }
 
+function collectProxyEnvEntries(): Array<[string, string]> {
+  const keys = [
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+  ];
+  const result: Array<[string, string]> = [];
+  let hasProxy = false;
+  for (const key of keys) {
+    const val = process.env[key]?.trim();
+    if (val) {
+      result.push([key, val]);
+      if (key.toLowerCase() !== "no_proxy") {
+        hasProxy = true;
+      }
+    }
+  }
+  if (hasProxy) {
+    const ensureTailscaleNoProxy = (key: "NO_PROXY" | "no_proxy"): void => {
+      const idx = result.findIndex(([k]) => k === key);
+      if (idx >= 0) {
+        const cur = result[idx]![1];
+        if (!cur.includes("100.64.0.0/10")) {
+          result[idx] = [key, `${cur},100.64.0.0/10`];
+        }
+      } else if (key === "NO_PROXY") {
+        result.push(["NO_PROXY", "localhost,127.0.0.1,::1,100.64.0.0/10"]);
+      }
+    };
+    ensureTailscaleNoProxy("NO_PROXY");
+  }
+  return result;
+}
+
 export async function installService(ctx: ServiceContext): Promise<{ logFile: string; detail: string }> {
   const paths = getAgyMeshPaths({ configDir: ctx.configDir, stateDir: ctx.stateDir });
   fs.mkdirSync(paths.stateDir, { recursive: true });
   const logFile = path.join(paths.stateDir, "serve.log");
   const workDir = getWorkDirFromCliScript(ctx.cliScriptPath);
+  const proxyEnvs = collectProxyEnvEntries();
 
   if (process.platform === "win32") {
     const launcher = path.join(paths.stateDir, "run-serve.cmd");
-    const cmdBody = `@echo off\r\n"${process.execPath}" "${ctx.cliScriptPath}" serve >> "${logFile}" 2>&1\r\n`;
+    const envLines = proxyEnvs.map(([k, v]) => `set "${k}=${v.replace(/"/g, "")}"`);
+    const cmdBody = [
+      "@echo off",
+      ...envLines,
+      `"${process.execPath}" "${ctx.cliScriptPath}" serve >> "${logFile}" 2>&1`,
+      "",
+    ].join("\r\n");
     fs.writeFileSync(launcher, cmdBody, "ascii");
 
     const escapedLauncher = launcher.replace(/'/g, "''");
     const escapedWorkDir = workDir.replace(/'/g, "''");
     const ps = [
       `$taskName = '${WINDOWS_TASK_NAME}'`,
-      `$action = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument ('/c "' + '${escapedLauncher}' + '"') -WorkingDirectory '${escapedWorkDir}'`,
+      `$action = New-ScheduledTaskAction -Execute 'conhost.exe' -Argument ('--headless cmd.exe /c "' + '${escapedLauncher}' + '"') -WorkingDirectory '${escapedWorkDir}'`,
       `$trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME`,
       `$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Days 0) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew`,
       `$principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited`,
@@ -134,7 +180,7 @@ export async function installService(ctx: ServiceContext): Promise<{ logFile: st
     await runPowerShell(ps);
     return {
       logFile,
-      detail: `Registered Windows interactive Session 1 Scheduled Task "${WINDOWS_TASK_NAME}" (auto-start at logon).`,
+      detail: `Registered headless Windows interactive Session 1 Scheduled Task "${WINDOWS_TASK_NAME}" (auto-start at logon${proxyEnvs.length > 0 ? ", proxy env preserved" : ""}).`,
     };
   }
 
@@ -142,6 +188,7 @@ export async function installService(ctx: ServiceContext): Promise<{ logFile: st
     const unitDir = path.join(os.homedir(), ".config", "systemd", "user");
     fs.mkdirSync(unitDir, { recursive: true });
     const unitFile = path.join(unitDir, LINUX_SERVICE_NAME);
+    const envLines = proxyEnvs.map(([k, v]) => `Environment="${k}=${v.replace(/"/g, '\\"')}"`);
     const unitContent = [
       "[Unit]",
       "Description=agy-mesh bidirectional MCP/ACP service",
@@ -150,6 +197,7 @@ export async function installService(ctx: ServiceContext): Promise<{ logFile: st
       "[Service]",
       "Type=simple",
       `WorkingDirectory=${workDir}`,
+      ...envLines,
       `ExecStart="${process.execPath}" "${ctx.cliScriptPath}" serve`,
       "Restart=on-failure",
       "RestartSec=5",
