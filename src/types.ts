@@ -114,18 +114,28 @@ export const LIMITS = {
   INLINE_TEXT_MAX_BYTES: 64 * 1024,
   /** Default artifact chunk size (256 KiB). */
   ARTIFACT_CHUNK_BYTES: 256 * 1024,
-  /** Default task_get long-poll wait (seconds). */
-  TASK_GET_DEFAULT_WAIT_SECONDS: 60,
+  /** Default task_get long-poll wait (seconds, safely under 60s MCP client defaults). */
+  TASK_GET_DEFAULT_WAIT_SECONDS: 45,
   /** Maximum task_get long-poll wait (seconds, safely under 180s MCP timeout). */
-  TASK_GET_MAX_WAIT_SECONDS: 120,
+  TASK_GET_MAX_WAIT_SECONDS: 110,
   /** Recommended peer MCP timeoutSeconds. */
-  PEER_MCP_TIMEOUT_SECONDS: 150,
+  PEER_MCP_TIMEOUT_SECONDS: 180,
   /** Default ACP stream idle watchdog timeout (seconds). */
   DEFAULT_WATCHDOG_IDLE_SECONDS: 300,
-  /** Default max file read size for host_read (512 KiB). */
-  HOST_READ_MAX_BYTES: 512 * 1024,
+  /** Default max file read size for host_read (64 KiB, prevents blowing remote context). */
+  HOST_READ_MAX_BYTES: 64 * 1024,
+  /** Default max lines returned by host_read when endLine is omitted. */
+  HOST_READ_DEFAULT_MAX_LINES: 400,
   /** Default max entries returned by host_list. */
   HOST_LIST_DEFAULT_MAX_ENTRIES: 300,
+  /** Default max matches returned by host_grep. */
+  HOST_GREP_DEFAULT_MAX_MATCHES: 80,
+  /** Hard cap on matches returned by host_grep. */
+  HOST_GREP_MAX_MATCHES: 300,
+  /** Skip files larger than 2 MiB during host_grep. */
+  HOST_GREP_MAX_FILE_BYTES: 2 * 1024 * 1024,
+  /** Truncate individual matched lines in host_grep to prevent huge single-line JSON dumps. */
+  HOST_GREP_MAX_LINE_CHARS: 300,
 } as const;
 
 export function detectNodeOs(): NodeOs {

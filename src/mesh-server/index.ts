@@ -843,7 +843,8 @@ export class MeshServer {
     server.registerTool(
       "host_read",
       {
-        description: "Read a text file (by line range) inside an allowed workspace on this node.",
+        description:
+          "Read a text file (capped at 400 lines / 64 KiB by default; pass start_line/end_line or use host_grep first for large files) inside an allowed workspace on this node.",
         inputSchema: {
           workspace_id: z.string().min(1),
           relative_path: z.string().min(1),
@@ -858,6 +859,46 @@ export class MeshServer {
             relativePath: args.relative_path,
             startLine: args.start_line,
             endLine: args.end_line,
+          });
+          return textAndJson(out);
+        } catch (err: unknown) {
+          return toolError(err);
+        }
+      },
+    );
+
+    server.registerTool(
+      "host_grep",
+      {
+        description:
+          "Search text or regex across files directly on this node (much faster and lighter than reading whole files with host_read).",
+        inputSchema: {
+          workspace_id: z.string().min(1),
+          pattern: z.string().min(1).max(500),
+          relative_path: z.string().default("."),
+          regex: z.boolean().default(false),
+          case_sensitive: z.boolean().default(false),
+          file_pattern: z.string().max(120).optional(),
+          context_lines: z.number().int().min(0).max(5).default(0),
+          max_matches: z
+            .number()
+            .int()
+            .min(1)
+            .max(LIMITS.HOST_GREP_MAX_MATCHES)
+            .default(LIMITS.HOST_GREP_DEFAULT_MAX_MATCHES),
+        },
+      },
+      async (args) => {
+        try {
+          const out = this.hostOps.hostGrep(callerNodeId, {
+            workspaceId: args.workspace_id,
+            pattern: args.pattern,
+            relativePath: args.relative_path,
+            regex: args.regex,
+            caseSensitive: args.case_sensitive,
+            filePattern: args.file_pattern,
+            contextLines: args.context_lines,
+            maxMatches: args.max_matches,
           });
           return textAndJson(out);
         } catch (err: unknown) {
@@ -1116,7 +1157,7 @@ export class MeshServer {
     const fullPromptParts: string[] = [];
     if (args.grant_host_ops !== "none" && args.caller_workspace_id) {
       fullPromptParts.push(
-        `[Delegation Context] You are assisting node "${callerNodeId}" on workspace "${args.caller_workspace_id}" (access: ${args.grant_host_ops}). Use the peer-${callerNodeId} host_* tools to inspect/edit files, run test commands, and capture screenshots on "${callerNodeId}".`,
+        `[Delegation Context] You are assisting node "${callerNodeId}" on workspace "${args.caller_workspace_id}" (access: ${args.grant_host_ops}). Use the peer-${callerNodeId} host_* tools on "${callerNodeId}". Prefer host_grep to locate symbols/patterns before reading targeted line ranges with host_read.`,
       );
     }
     if (args.context) {
@@ -1146,8 +1187,18 @@ export class MeshServer {
       onProgress: (ev) => {
         const cur = this.taskStore.getTask(taskId);
         if (cur && !isTerminalTaskStatus(cur.status)) {
+          cur.updatedAt = new Date().toISOString();
           if (ev.kind === "tool") {
-            cur.toolEvents.push(ev.summary);
+            if (ev.toolEvents) {
+              cur.toolEvents = ev.toolEvents;
+            } else if (cur.toolEvents.length < 200) {
+              cur.toolEvents.push(ev.summary);
+            }
+            if (!cur.summary.startsWith("Generating response")) {
+              cur.summary = `Running in official agy ACP (${cur.toolEvents.length} tool calls; latest: ${ev.summary})`;
+            }
+          } else if (ev.kind === "text" && ev.totalTextChars) {
+            cur.summary = `Generating response (${ev.totalTextChars} chars, ${cur.toolEvents.length} tool calls)...`;
           }
         }
       },

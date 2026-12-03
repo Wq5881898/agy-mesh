@@ -16,6 +16,7 @@ const DEFAULT_IGNORED_DIRS = new Set([
   "node_modules",
   "dist",
   ".agy-mesh",
+  ".cache",
   ".venv",
   "__pycache__",
 ]);
@@ -62,6 +63,35 @@ export interface HostReadResult {
   startLine: number;
   endLine: number;
   content: string;
+  truncated: boolean;
+  hint?: string;
+}
+
+export interface HostGrepParams {
+  workspaceId: string;
+  pattern: string;
+  relativePath?: string;
+  regex?: boolean;
+  caseSensitive?: boolean;
+  filePattern?: string;
+  contextLines?: number;
+  maxMatches?: number;
+}
+
+export interface HostGrepMatch {
+  path: string;
+  line: number;
+  text: string;
+  before?: string[];
+  after?: string[];
+}
+
+export interface HostGrepResult {
+  workspaceId: string;
+  basePath: string;
+  pattern: string;
+  filesSearched: number;
+  matches: HostGrepMatch[];
   truncated: boolean;
 }
 
@@ -244,11 +274,12 @@ export class HostOps {
       const lines = text.split(/\r?\n/);
       const totalLines = lines.length;
       const startLine = Math.max(1, params.startLine ?? 1);
-      const requestedEnd = params.endLine ? Math.min(totalLines, params.endLine) : totalLines;
+      const defaultEnd = Math.min(totalLines, startLine + LIMITS.HOST_READ_DEFAULT_MAX_LINES - 1);
+      const requestedEnd = params.endLine ? Math.min(totalLines, params.endLine) : defaultEnd;
       const endLine = Math.max(startLine, requestedEnd);
 
       let slice = lines.slice(startLine - 1, endLine).join("\n");
-      let truncated = false;
+      let truncated = !params.endLine && endLine < totalLines;
       if (Buffer.byteLength(slice, "utf8") > LIMITS.HOST_READ_MAX_BYTES) {
         slice = Buffer.from(slice, "utf8")
           .subarray(0, LIMITS.HOST_READ_MAX_BYTES)
@@ -275,9 +306,186 @@ export class HostOps {
         endLine,
         content: slice,
         truncated,
+        ...(truncated
+          ? {
+              hint: `Truncated at line ${endLine}/${totalLines} (max ${LIMITS.HOST_READ_MAX_BYTES} bytes / ${LIMITS.HOST_READ_DEFAULT_MAX_LINES} lines). Pass start_line/end_line or use host_grep to locate specific symbols first.`,
+            }
+          : {}),
       };
     } catch (err: unknown) {
       this.auditError(callerNodeId, "host_read", params.workspaceId, params.relativePath, started, err);
+      throw err;
+    }
+  }
+
+  hostGrep(callerNodeId: string, params: HostGrepParams): HostGrepResult {
+    const started = Date.now();
+    try {
+      this.guard.assertAccess(params.workspaceId, "read");
+      if (!params.pattern || params.pattern.length === 0) {
+        throw new Error("host_grep requires a non-empty pattern.");
+      }
+
+      const resolved = this.guard.resolvePath(params.workspaceId, params.relativePath ?? ".", {
+        mustExist: true,
+      });
+
+      const caseSensitive = params.caseSensitive ?? false;
+      const contextLines = Math.max(0, Math.min(params.contextLines ?? 0, 5));
+      const maxMatches = Math.max(
+        1,
+        Math.min(params.maxMatches ?? LIMITS.HOST_GREP_DEFAULT_MAX_MATCHES, LIMITS.HOST_GREP_MAX_MATCHES),
+      );
+      const fileFilter = params.filePattern?.trim().toLowerCase();
+
+      let matcher: (line: string) => boolean;
+      if (params.regex) {
+        const re = new RegExp(params.pattern, caseSensitive ? "" : "i");
+        matcher = (line: string) => re.test(line);
+      } else {
+        const needle = caseSensitive ? params.pattern : params.pattern.toLowerCase();
+        matcher = (line: string) =>
+          caseSensitive ? line.includes(needle) : line.toLowerCase().includes(needle);
+      }
+
+      const matches: HostGrepMatch[] = [];
+      let filesSearched = 0;
+      let truncated = false;
+
+      const clipLine = (s: string): string =>
+        s.length > LIMITS.HOST_GREP_MAX_LINE_CHARS
+          ? `${s.slice(0, LIMITS.HOST_GREP_MAX_LINE_CHARS)}...`
+          : s;
+
+      const searchFile = (fullPath: string, relPath: string): void => {
+        if (truncated) {
+          return;
+        }
+        if (fileFilter && !relPath.toLowerCase().includes(fileFilter)) {
+          return;
+        }
+        let stat: fs.Stats;
+        try {
+          stat = fs.statSync(fullPath);
+        } catch {
+          return;
+        }
+        if (!stat.isFile() || stat.size === 0 || stat.size > LIMITS.HOST_GREP_MAX_FILE_BYTES) {
+          return;
+        }
+
+        let buf: Buffer;
+        try {
+          buf = fs.readFileSync(fullPath);
+        } catch {
+          return;
+        }
+        const sampleLen = Math.min(buf.length, 4096);
+        for (let i = 0; i < sampleLen; i++) {
+          if (buf[i] === 0) {
+            return;
+          }
+        }
+
+        filesSearched++;
+        const lines = buf.toString("utf8").split(/\r?\n/);
+        for (let idx = 0; idx < lines.length; idx++) {
+          const line = lines[idx]!;
+          if (matcher(line)) {
+            if (matches.length >= maxMatches) {
+              truncated = true;
+              return;
+            }
+            const item: HostGrepMatch = {
+              path: relPath,
+              line: idx + 1,
+              text: clipLine(line),
+            };
+            if (contextLines > 0) {
+              const beforeStart = Math.max(0, idx - contextLines);
+              const afterEnd = Math.min(lines.length - 1, idx + contextLines);
+              if (beforeStart < idx) {
+                item.before = lines.slice(beforeStart, idx).map(clipLine);
+              }
+              if (afterEnd > idx) {
+                item.after = lines.slice(idx + 1, afterEnd + 1).map(clipLine);
+              }
+            }
+            matches.push(item);
+          }
+        }
+      };
+
+      const walk = (dirPath: string): void => {
+        if (truncated) {
+          return;
+        }
+        let dirents: fs.Dirent[];
+        try {
+          dirents = fs.readdirSync(dirPath, { withFileTypes: true });
+        } catch {
+          return;
+        }
+        dirents.sort((a, b) => a.name.localeCompare(b.name));
+
+        for (const dirent of dirents) {
+          if (truncated) {
+            return;
+          }
+          if (dirent.isDirectory() && DEFAULT_IGNORED_DIRS.has(dirent.name)) {
+            continue;
+          }
+          const full = path.join(dirPath, dirent.name);
+          const relFromRoot = path
+            .relative(resolved.workspaceRoot, full)
+            .split(path.sep)
+            .join("/");
+
+          if (dirent.isSymbolicLink()) {
+            try {
+              this.guard.resolvePath(params.workspaceId, relFromRoot, { mustExist: true });
+            } catch {
+              continue;
+            }
+          }
+
+          if (dirent.isDirectory()) {
+            walk(full);
+          } else if (dirent.isFile()) {
+            searchFile(full, relFromRoot);
+          }
+        }
+      };
+
+      const baseStat = fs.statSync(resolved.absolutePath);
+      if (baseStat.isFile()) {
+        searchFile(resolved.absolutePath, resolved.relativePath);
+      } else {
+        walk(resolved.absolutePath);
+      }
+
+      const result: HostGrepResult = {
+        workspaceId: params.workspaceId,
+        basePath: resolved.relativePath,
+        pattern: params.pattern,
+        filesSearched,
+        matches,
+        truncated,
+      };
+      this.audit({
+        timestamp: new Date().toISOString(),
+        callerNodeId,
+        tool: "host_grep",
+        workspaceId: params.workspaceId,
+        targetPath: resolved.relativePath,
+        commandSummary: params.pattern.slice(0, 120),
+        status: "ok",
+        durationMs: Date.now() - started,
+        bytesOut: Buffer.byteLength(JSON.stringify(matches), "utf8"),
+      });
+      return result;
+    } catch (err: unknown) {
+      this.auditError(callerNodeId, "host_grep", params.workspaceId, params.relativePath, started, err);
       throw err;
     }
   }

@@ -182,6 +182,7 @@ describe("Stage 2: ACP Runner & Error Classification", () => {
   it("auto-approves only explicitly granted caller reverse host_ops MCP tools", async () => {
     const readonlyAllow = buildGrantedHostOpsAllowlist("peer-node-a", "readonly");
     assert.equal(isPermissionTitleAutoApproved("Run mcp_peer-node-a_host_read", readonlyAllow), true);
+    assert.equal(isPermissionTitleAutoApproved("Run mcp_peer-node-a_host_grep", readonlyAllow), true);
     assert.equal(isPermissionTitleAutoApproved("Run mcp_peer-node-a_host_edit", readonlyAllow), false);
     assert.equal(isPermissionTitleAutoApproved("Run mcp_peer-node-a_host_run_command", readonlyAllow), false);
     assert.equal(isPermissionTitleAutoApproved("Run mcp_peer-other_host_read", readonlyAllow), false);

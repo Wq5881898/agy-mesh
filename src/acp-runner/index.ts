@@ -220,7 +220,7 @@ export function buildGrantedHostOpsAllowlist(
   if (grantHostOps === "none") {
     return [];
   }
-  const tools = ["node_info", "host_list", "host_read", "host_screenshot"];
+  const tools = ["node_info", "host_list", "host_read", "host_grep", "host_screenshot"];
   if (grantHostOps === "verify" || grantHostOps === "readwrite") {
     tools.push("host_run_command");
   }
@@ -267,7 +267,12 @@ export interface AcpRunRequest {
     base64Data: string;
   }>;
   /** Optional progress callback for status/TUI/UI streaming (never includes agent_thought_chunk). */
-  onProgress?: (event: { kind: "text" | "tool"; summary: string }) => void;
+  onProgress?: (event: {
+    kind: "text" | "tool";
+    summary: string;
+    totalTextChars?: number;
+    toolEvents?: string[];
+  }) => void;
   /** Internal test hook: connect directly to an in-process ACP AgentApp without spawning a subprocess. */
   inProcessAgent?: acp.AgentApp;
 }
@@ -331,7 +336,9 @@ export class AcpRunner {
 
     const stderrRing = new StderrRingBuffer(32 * 1024);
     const answerChunks: string[] = [];
+    let answerCharCount = 0;
     const toolEvents: string[] = [];
+    const toolEventIdxByCallId = new Map<string, number>();
 
     const cleanupSubprocess = async (): Promise<void> => {
       if (cleanedUp) {
@@ -425,22 +432,35 @@ export class AcpRunner {
               const content = (update as { content?: { type?: string; text?: string } }).content;
               if (content?.type === "text" && typeof content.text === "string") {
                 answerChunks.push(content.text);
+                answerCharCount += content.text.length;
                 request.onProgress?.({
                   kind: "text",
                   summary: content.text.slice(0, 120),
+                  totalTextChars: answerCharCount,
                 });
               }
             } else if (kind === "tool_call" || kind === "tool_call_update") {
+              const toolCallId = (update as { toolCallId?: string }).toolCallId;
               const title =
                 (update as { title?: string; toolCallId?: string }).title ||
-                (update as { toolCallId?: string }).toolCallId ||
+                toolCallId ||
                 kind;
               const status = (update as { status?: string }).status ?? "";
               const label = status ? `${title} (${status})` : title;
-              if (toolEvents.length < 200) {
+              if (toolCallId && toolEventIdxByCallId.has(toolCallId)) {
+                toolEvents[toolEventIdxByCallId.get(toolCallId)!] = label;
+              } else if (toolEvents.length < 200) {
+                const idx = toolEvents.length;
                 toolEvents.push(label);
+                if (toolCallId) {
+                  toolEventIdxByCallId.set(toolCallId, idx);
+                }
               }
-              request.onProgress?.({ kind: "tool", summary: label });
+              request.onProgress?.({
+                kind: "tool",
+                summary: label,
+                toolEvents: toolEvents.slice(),
+              });
             }
           });
 

@@ -74,6 +74,40 @@ describe("HostOps", () => {
     );
   });
 
+  it("caps default host_read line count with truncation hint and supports fast host_grep", () => {
+    const bigLines = Array.from({ length: 450 }, (_, i) => `row_${i + 1}: value=${i % 7}`).join("\n");
+    fs.writeFileSync(path.join(wsDir, "src", "big.txt"), bigLines, "utf8");
+
+    const capped = hostOps.hostRead("node-b", {
+      workspaceId: "repo",
+      relativePath: "src/big.txt",
+    });
+    assert.equal(capped.endLine, 400);
+    assert.equal(capped.totalLines, 450);
+    assert.equal(capped.truncated, true);
+    assert.ok(capped.hint && capped.hint.includes("host_grep"));
+
+    const grep = hostOps.hostGrep("node-b", {
+      workspaceId: "repo",
+      pattern: "row_420",
+      filePattern: ".txt",
+      contextLines: 1,
+    });
+    assert.equal(grep.matches.length, 1);
+    assert.equal(grep.matches[0]?.path, "src/big.txt");
+    assert.equal(grep.matches[0]?.line, 420);
+    assert.deepEqual(grep.matches[0]?.before, ["row_419: value=5"]);
+    assert.deepEqual(grep.matches[0]?.after, ["row_421: value=0"]);
+
+    const regexGrep = hostOps.hostGrep("node-b", {
+      workspaceId: "repo",
+      pattern: "export\\s+const\\s+greeting",
+      regex: true,
+    });
+    assert.equal(regexGrep.matches.length, 1);
+    assert.equal(regexGrep.matches[0]?.path, "src/hello.ts");
+  });
+
   it("writes and edits files atomically and logs audit entries", () => {
     const created = hostOps.hostEdit("node-b", {
       workspaceId: "repo",

@@ -62,16 +62,41 @@ export function isTerminalTaskStatus(status: TaskStatus): boolean {
 
 export class TaskStore {
   private readonly tasksDir: string;
+  private readonly auditsFile: string;
   private readonly tasks = new Map<string, TaskRecord>();
   private readonly artifacts = new Map<string, ArtifactRecord>();
   private readonly waiters = new Map<string, Set<() => void>>();
   private readonly audits: AuditEntry[] = [];
-  private readonly maxAudits = 200;
+  private readonly maxAudits = 500;
 
   constructor(tasksDir: string) {
     this.tasksDir = tasksDir;
+    this.auditsFile = path.join(path.dirname(tasksDir), "audits.jsonl");
     fs.mkdirSync(this.tasksDir, { recursive: true });
     this.loadAndRecoverExistingTasks();
+    this.loadRecentAudits();
+  }
+
+  private loadRecentAudits(): void {
+    if (!fs.existsSync(this.auditsFile)) {
+      return;
+    }
+    try {
+      const lines = fs.readFileSync(this.auditsFile, "utf8").split(/\r?\n/).filter(Boolean);
+      const recent = lines.slice(-this.maxAudits).reverse();
+      for (const line of recent) {
+        try {
+          const parsed = JSON.parse(line) as AuditEntry;
+          if (parsed && parsed.timestamp && parsed.tool) {
+            this.audits.push(parsed);
+          }
+        } catch {
+          // skip malformed audit line
+        }
+      }
+    } catch {
+      // ignore unreadable audit log
+    }
   }
 
   private loadAndRecoverExistingTasks(): void {
@@ -155,7 +180,7 @@ export class TaskStore {
     }
 
     const clampedMs = Math.min(waitSeconds, LIMITS.TASK_GET_MAX_WAIT_SECONDS) * 1000;
-    const prevUpdatedAt = current.updatedAt;
+    const prevStatus = current.status;
 
     await new Promise<void>((resolve) => {
       let done = false;
@@ -170,7 +195,7 @@ export class TaskStore {
       };
       const onChange = (): void => {
         const latest = this.tasks.get(taskId);
-        if (!latest || isTerminalTaskStatus(latest.status) || latest.updatedAt !== prevUpdatedAt) {
+        if (!latest || isTerminalTaskStatus(latest.status) || latest.status !== prevStatus) {
           finish();
         }
       };
@@ -272,6 +297,11 @@ export class TaskStore {
     this.audits.unshift(entry);
     if (this.audits.length > this.maxAudits) {
       this.audits.length = this.maxAudits;
+    }
+    try {
+      fs.appendFileSync(this.auditsFile, `${JSON.stringify(entry)}\n`, "utf8");
+    } catch {
+      // non-fatal if disk append fails
     }
   }
 

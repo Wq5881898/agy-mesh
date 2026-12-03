@@ -134,33 +134,89 @@ export interface PeerProxyOptions {
  * - Automatically attaches call-chain metadata and loads local attachment paths as bytes.
  */
 export async function startPeerStdioProxy(options: PeerProxyOptions): Promise<void> {
-  const callRemote = async (toolName: string, toolArgs: Record<string, unknown>) => {
-    const client = new Client({
-      name: `agy-mesh-peer-${options.selfNodeId}`,
-      version: APP_VERSION,
-    });
-    const transport = new StreamableHTTPClientTransport(new URL(options.peer.url), {
-      requestInit: {
-        headers: {
-          Authorization: `Bearer ${options.peer.token}`,
-        },
-      },
-    });
-    try {
-      await client.connect(transport);
-      const res = await client.callTool({
-        name: toolName,
-        arguments: toolArgs,
+  const IDEMPOTENT_READ_TOOLS = new Set([
+    "node_info",
+    "task_get",
+    "artifact_get",
+    "host_list",
+    "host_read",
+    "host_grep",
+  ]);
+
+  let cachedClient: Client | null = null;
+  let connectingPromise: Promise<Client> | null = null;
+
+  const dropCachedClient = async (target?: Client | null): Promise<void> => {
+    const clientToClose = target ?? cachedClient;
+    if (clientToClose && clientToClose === cachedClient) {
+      cachedClient = null;
+    }
+    if (clientToClose) {
+      await clientToClose.close().catch(() => undefined);
+    }
+  };
+
+  const getConnectedClient = async (): Promise<Client> => {
+    if (cachedClient) {
+      return cachedClient;
+    }
+    if (connectingPromise) {
+      return connectingPromise;
+    }
+    connectingPromise = (async () => {
+      const client = new Client({
+        name: `agy-mesh-peer-${options.selfNodeId}`,
+        version: APP_VERSION,
       });
-      return res as {
-        isError?: boolean;
-        content: Array<
-          | { type: "text"; text: string }
-          | { type: "image"; data: string; mimeType: string }
-        >;
-      };
-    } finally {
-      await client.close().catch(() => undefined);
+      const transport = new StreamableHTTPClientTransport(new URL(options.peer.url), {
+        requestInit: {
+          headers: {
+            Authorization: `Bearer ${options.peer.token}`,
+          },
+        },
+      });
+      await client.connect(transport);
+      cachedClient = client;
+      return client;
+    })().finally(() => {
+      connectingPromise = null;
+    });
+    return connectingPromise;
+  };
+
+  const callRemote = async (toolName: string, toolArgs: Record<string, unknown>) => {
+    const reqTimeoutMs = LIMITS.PEER_MCP_TIMEOUT_SECONDS * 1000;
+    const invokeOnce = async () => {
+      const client = await getConnectedClient();
+      try {
+        const res = await client.callTool(
+          {
+            name: toolName,
+            arguments: toolArgs,
+          },
+          undefined,
+          { timeout: reqTimeoutMs },
+        );
+        return res as {
+          isError?: boolean;
+          content: Array<
+            | { type: "text"; text: string }
+            | { type: "image"; data: string; mimeType: string }
+          >;
+        };
+      } catch (err) {
+        await dropCachedClient(client);
+        throw err;
+      }
+    };
+
+    try {
+      return await invokeOnce();
+    } catch (err) {
+      if (IDEMPOTENT_READ_TOOLS.has(toolName)) {
+        return await invokeOnce();
+      }
+      throw err;
     }
   };
 
@@ -288,7 +344,7 @@ export async function startPeerStdioProxy(options: PeerProxyOptions): Promise<vo
   stdioServer.registerTool(
     "host_read",
     {
-      description: `Read a text file inside an allowed workspace on "${options.peer.nodeId}".`,
+      description: `Read a text file (capped at 400 lines / 64 KiB by default; use start_line/end_line or host_grep for large files) inside a workspace on "${options.peer.nodeId}".`,
       inputSchema: {
         workspace_id: z.string().min(1),
         relative_path: z.string().min(1),
@@ -297,6 +353,29 @@ export async function startPeerStdioProxy(options: PeerProxyOptions): Promise<vo
       },
     },
     async (args) => callRemote("host_read", args),
+  );
+
+  stdioServer.registerTool(
+    "host_grep",
+    {
+      description: `Search text or regex across files directly on "${options.peer.nodeId}" (much faster and lighter than reading whole files).`,
+      inputSchema: {
+        workspace_id: z.string().min(1),
+        pattern: z.string().min(1).max(500),
+        relative_path: z.string().default("."),
+        regex: z.boolean().default(false),
+        case_sensitive: z.boolean().default(false),
+        file_pattern: z.string().max(120).optional(),
+        context_lines: z.number().int().min(0).max(5).default(0),
+        max_matches: z
+          .number()
+          .int()
+          .min(1)
+          .max(LIMITS.HOST_GREP_MAX_MATCHES)
+          .default(LIMITS.HOST_GREP_DEFAULT_MAX_MATCHES),
+      },
+    },
+    async (args) => callRemote("host_grep", args),
   );
 
   stdioServer.registerTool(
