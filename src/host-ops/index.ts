@@ -338,14 +338,23 @@ export class HostOps {
       );
       const fileFilter = params.filePattern?.trim().toLowerCase();
 
+      const useRegex = params.regex ?? true;
       let matcher: (line: string) => boolean;
-      if (params.regex) {
-        const re = new RegExp(params.pattern, caseSensitive ? "" : "i");
-        matcher = (line: string) => re.test(line);
-      } else {
+      const makeLiteralMatcher = (): ((line: string) => boolean) => {
         const needle = caseSensitive ? params.pattern : params.pattern.toLowerCase();
-        matcher = (line: string) =>
+        return (line: string) =>
           caseSensitive ? line.includes(needle) : line.toLowerCase().includes(needle);
+      };
+      if (useRegex) {
+        try {
+          const re = new RegExp(params.pattern, caseSensitive ? "" : "i");
+          matcher = (line: string) => re.test(line);
+        } catch {
+          // Gracefully fall back to literal substring search if caller passed unescaped metacharacters
+          matcher = makeLiteralMatcher();
+        }
+      } else {
+        matcher = makeLiteralMatcher();
       }
 
       const matches: HostGrepMatch[] = [];

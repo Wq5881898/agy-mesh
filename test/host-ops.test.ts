@@ -106,6 +106,22 @@ describe("HostOps", () => {
     });
     assert.equal(regexGrep.matches.length, 1);
     assert.equal(regexGrep.matches[0]?.path, "src/hello.ts");
+
+    // Default regex=true handles pipe alternation without needing explicit regex: true
+    const pipeGrep = hostOps.hostGrep("node-b", {
+      workspaceId: "repo",
+      pattern: "row_420|greeting",
+    });
+    assert.equal(pipeGrep.matches.length, 2);
+
+    // Invalid regex syntax falls back cleanly to literal matching without throwing
+    fs.writeFileSync(path.join(wsDir, "src", "brackets.txt"), "marker [unclosed bracket\n", "utf8");
+    const fallbackGrep = hostOps.hostGrep("node-b", {
+      workspaceId: "repo",
+      pattern: "[unclosed",
+    });
+    assert.equal(fallbackGrep.matches.length, 1);
+    assert.equal(fallbackGrep.matches[0]?.path, "src/brackets.txt");
   });
 
   it("writes and edits files atomically and logs audit entries", () => {

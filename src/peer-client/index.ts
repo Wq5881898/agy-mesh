@@ -358,12 +358,12 @@ export async function startPeerStdioProxy(options: PeerProxyOptions): Promise<vo
   stdioServer.registerTool(
     "host_grep",
     {
-      description: `Search text or regex across files directly on "${options.peer.nodeId}" (much faster and lighter than reading whole files).`,
+      description: `Search regex (default; invalid regex falls back to literal) or literal text across files directly on "${options.peer.nodeId}".`,
       inputSchema: {
         workspace_id: z.string().min(1),
         pattern: z.string().min(1).max(500),
         relative_path: z.string().default("."),
-        regex: z.boolean().default(false),
+        regex: z.boolean().default(true),
         case_sensitive: z.boolean().default(false),
         file_pattern: z.string().max(120).optional(),
         context_lines: z.number().int().min(0).max(5).default(0),
