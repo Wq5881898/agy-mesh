@@ -762,7 +762,15 @@ export class MeshServer {
           workspace_id: z.string().min(1).max(512).optional(),
           mode: z.enum(["default", "accept-edits", "plan"]).default("accept-edits"),
           context: z.string().max(512_000).optional(),
-          timeout_seconds: z.number().int().min(10).max(7200).optional(),
+          timeout_seconds: z
+            .number()
+            .int()
+            .min(10)
+            .max(7200)
+            .optional()
+            .describe(
+              "Optional total task timeout in seconds (defaults to this node's configured default, e.g. 3600s). Usually omit this parameter.",
+            ),
           grant_host_ops: z.enum(["none", "readonly", "verify", "readwrite"]).default("none"),
           caller_workspace_id: z.string().max(512).optional(),
           attachments: z

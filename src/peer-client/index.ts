@@ -243,7 +243,15 @@ export async function startPeerStdioProxy(options: PeerProxyOptions): Promise<vo
         workspace_id: z.string().min(1).max(512).optional(),
         mode: z.enum(["default", "accept-edits", "plan"]).default("accept-edits"),
         context: z.string().max(512_000).optional(),
-        timeout_seconds: z.number().int().min(10).max(7200).optional(),
+        timeout_seconds: z
+          .number()
+          .int()
+          .min(10)
+          .max(7200)
+          .optional()
+          .describe(
+            "Optional total task timeout in seconds (defaults to 3600s on the peer). Usually omit this parameter; avoid setting short values like 180s for multi-step or real-machine tasks.",
+          ),
         grant_host_ops: z.enum(["none", "readonly", "verify", "readwrite"]).default("none"),
         caller_workspace_id: z.string().max(512).optional(),
         attachments: z
