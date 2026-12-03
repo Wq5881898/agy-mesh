@@ -218,6 +218,17 @@ describe("Stage 2: ACP Runner & Error Classification", () => {
     assert.equal(deniedOut.status, "needs_approval");
     assert.equal(deniedOut.errorCategory, "permission_denied");
     assert.ok(deniedOut.summary.includes("mcp_peer-node-a_task_submit"));
+
+    const openOut = await runner.run({
+      taskId: "t_auto_all",
+      cwd: process.cwd(),
+      prompt: "Run local shell",
+      mode: "accept-edits",
+      timeoutSeconds: 10,
+      autoApproveAll: true,
+      inProcessAgent: createMockAcpAgent("needs_approval"),
+    });
+    assert.notEqual(openOut.status, "needs_approval");
   });
 
   it("cancels an active ACP turn cleanly", async () => {

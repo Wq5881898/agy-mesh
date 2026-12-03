@@ -262,6 +262,8 @@ export interface AcpRunRequest {
   scopedMcpServers?: AcpScopedMcpServer[];
   /** Strict allowlist of caller-granted reverse host-ops MCP tools eligible for allow_once auto-approval. */
   autoApproveMcpTools?: AutoApproveMcpTool[];
+  /** Opt-in: approve every permission prompt with allow_once (trusted/test machines only). */
+  autoApproveAll?: boolean;
   attachments?: Array<{
     mimeType: string;
     base64Data: string;
@@ -395,7 +397,10 @@ export class AcpRunner {
           .onRequest(acp.methods.client.session.requestPermission, async (ctx) => {
             watchdog.touch();
             const title = ctx.params.toolCall?.title || "unspecified tool operation";
-            if (isPermissionTitleAutoApproved(title, request.autoApproveMcpTools)) {
+            if (
+              request.autoApproveAll ||
+              isPermissionTitleAutoApproved(title, request.autoApproveMcpTools)
+            ) {
               const allowOption =
                 ctx.params.options?.find((opt) => opt.kind === "allow_once") ??
                 ctx.params.options?.find((opt) => opt.kind === "allow_always");

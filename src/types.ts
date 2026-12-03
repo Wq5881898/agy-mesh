@@ -71,6 +71,8 @@ export interface NodeConfig {
   watchdogIdleSeconds: number;
   /** When true, any existing local directory path may be used as workspace_id without pre-registering in workspaces[]. Default false. */
   allowAnyWorkspace?: boolean;
+  /** Test/trusted-machine opt-in: auto-approve (allow_once) every ACP permission prompt, including local shell commands. Default false. */
+  autoApproveAllPermissions?: boolean;
   /** Default access level applied to ad-hoc directory paths when allowAnyWorkspace is true (defaults to "readwrite"). */
   defaultOpenWorkspaceAccess?: WorkspaceAccess;
   workspaces: WorkspaceDefinition[];

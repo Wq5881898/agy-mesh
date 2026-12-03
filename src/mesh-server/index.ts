@@ -1179,6 +1179,7 @@ export class MeshServer {
       idleWatchdogSeconds: this.config.watchdogIdleSeconds,
       scopedMcpServers,
       autoApproveMcpTools,
+      autoApproveAll: this.config.autoApproveAllPermissions === true,
       attachments: args.attachments?.map((a) => ({
         mimeType: a.mime_type,
         base64Data: a.base64_data,
