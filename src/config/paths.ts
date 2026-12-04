@@ -11,6 +11,7 @@ export interface AgyMeshPaths {
   commandLogsDir: string;
   tasksDir: string;
   agyGlobalMcpConfig: string;
+  agyGlobalSkillsDir: string;
 }
 
 export function getAgyMeshPaths(override?: {
@@ -47,5 +48,6 @@ export function getAgyMeshPaths(override?: {
     commandLogsDir: path.join(stateDir, "command-logs"),
     tasksDir: path.join(stateDir, "tasks"),
     agyGlobalMcpConfig: path.join(home, ".gemini", "config", "mcp_config.json"),
+    agyGlobalSkillsDir: path.join(home, ".gemini", "config", "skills"),
   };
 }

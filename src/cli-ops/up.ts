@@ -4,6 +4,10 @@ import { loadNodeConfig, saveNodeConfig } from "../config/store.js";
 import type { NodeConfig } from "../types.js";
 import type { AutoJoinOutcome } from "./auto-mesh.js";
 import { runInit } from "./init.js";
+import {
+  installPeerSkillInAgyConfig,
+  upsertUnifiedRouterInAgyMcpConfig,
+} from "./mcp-config.js";
 import { collectMeshStatus, formatStatusTable } from "./monitor.js";
 import {
   ensureWindowsTailscaleFirewall,
@@ -27,6 +31,8 @@ export interface UpResult {
   configFile: string;
   config: NodeConfig;
   initializedNew: boolean;
+  mcpRouterRegistered: string;
+  peerSkillInstalled: string;
   firewall: FirewallCheckResult;
   serviceDetail?: string;
   serviceHealthy?: boolean;
@@ -111,6 +117,13 @@ export async function runUp(options: UpOptions): Promise<UpResult> {
     initializedNew = true;
   }
 
+  const mcpRes = upsertUnifiedRouterInAgyMcpConfig({
+    mcpConfigPath: paths.agyGlobalMcpConfig,
+    cliScriptPath: options.cliScriptPath,
+    removeLegacyPeerEntries: true,
+  });
+  const skillRes = installPeerSkillInAgyConfig(paths.agyGlobalSkillsDir);
+
   const firewall = await ensureWindowsTailscaleFirewall(config.port);
 
   let serviceDetail: string | undefined;
@@ -142,6 +155,8 @@ export async function runUp(options: UpOptions): Promise<UpResult> {
     configFile: paths.configFile,
     config,
     initializedNew,
+    mcpRouterRegistered: mcpRes.mcpConfigPath,
+    peerSkillInstalled: skillRes.skillFile,
     firewall,
     serviceDetail,
     serviceHealthy,

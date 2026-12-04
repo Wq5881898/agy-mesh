@@ -24,6 +24,7 @@ import { getAgyMeshPaths } from "./config/paths.js";
 import { loadNodeConfig } from "./config/store.js";
 import { MeshServer } from "./mesh-server/index.js";
 import { startPeerStdioProxy } from "./peer-client/index.js";
+import { startMeshRouterStdioProxy } from "./peer-client/router.js";
 import type { WorkspaceDefinition } from "./types.js";
 
 const VERSION = "0.2.0";
@@ -66,8 +67,10 @@ Pairing (all generate per-caller independent Bearer access tokens):
 Runtime & Monitoring:
   serve [--no-ui] [--accept-pair]
       Start bidirectional Streamable HTTP MCP server + /health + /status + 127.0.0.1/ui
+  router
+      Run unified dynamic MCP router over stdio (registered once as "agy-mesh" in mcp_config.json)
   peer --peer <node-id> [--root-task <id> --parent-task <id> --ancestors <a,b> --deadline <ms>]
-      Run stdio MCP client bridge (invoked automatically by official agy)
+      Run single-peer stdio MCP client bridge (used for scoped reverse callbacks in ACP tasks)
   status
       Print 1-second online/busy snapshot of local node and all paired peers
   top
@@ -131,6 +134,8 @@ async function main(): Promise<void> {
     console.log(
       `  Policy   : allowAnyWorkspace=${Boolean(res.config.allowAnyWorkspace)}, autoApproveAllPermissions=${Boolean(res.config.autoApproveAllPermissions)}`,
     );
+    console.log(`  MCP      : unified router "agy-mesh" -> ${res.mcpRouterRegistered}`);
+    console.log(`  Skill    : /peer -> ${res.peerSkillInstalled}`);
     if (res.firewall.status === "created" || res.firewall.status === "ok") {
       console.log(`  Firewall : ${res.firewall.detail}`);
     } else if (res.firewall.status === "needs_admin") {
@@ -309,6 +314,12 @@ async function main(): Promise<void> {
     };
     process.on("SIGINT", () => shutdown("SIGINT"));
     process.on("SIGTERM", () => shutdown("SIGTERM"));
+    return;
+  }
+
+  if (cmd === "router") {
+    const paths = getAgyMeshPaths();
+    await startMeshRouterStdioProxy({ configFile: paths.configFile });
     return;
   }
 

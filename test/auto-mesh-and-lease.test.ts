@@ -9,9 +9,14 @@ import {
   normalizeRemoteIpv4,
   type DiscoveredNode,
 } from "../src/cli-ops/discover.js";
+import {
+  installPeerSkillInAgyConfig,
+  upsertUnifiedRouterInAgyMcpConfig,
+} from "../src/cli-ops/mcp-config.js";
 import { createDefaultConfig, saveNodeConfig } from "../src/config/store.js";
 import { HostOps } from "../src/host-ops/index.js";
 import { LoopGuard, MeshProtocolError, MeshServer } from "../src/mesh-server/index.js";
+import { probeLiveMeshPeers, resolvePeerStrict } from "../src/peer-client/router.js";
 import type { AuditEntry } from "../src/types.js";
 import { WorkspaceGuard, WorkspaceGuardError } from "../src/workspace-guard/index.js";
 
@@ -233,8 +238,15 @@ describe("v0.3: Zero-Key Auto-Mesh, Security Checks, 3-Node Full Mesh & Write Le
       const mcpC = JSON.parse(fs.readFileSync(nodeC.mcpConfigPath, "utf8")) as {
         mcpServers: Record<string, unknown>;
       };
-      assert.ok("peer-node-a" in mcpC.mcpServers);
-      assert.ok("peer-node-b" in mcpC.mcpServers);
+      assert.ok("agy-mesh" in mcpC.mcpServers);
+      assert.ok(!("peer-node-a" in mcpC.mcpServers));
+      assert.ok(!("peer-node-b" in mcpC.mcpServers));
+
+      // Live router dynamically probes newly joined peers without restart
+      const probed = await probeLiveMeshPeers(nodeC.cfg, true);
+      assert.equal(probed.selfNodeId, "node-c");
+      assert.deepEqual(probed.peers.map((p) => p.nodeId).sort(), ["node-a", "node-b"]);
+      assert.ok(probed.peers.every((p) => p.online));
 
       // 3. Verify real authenticated /status works across all 3 pairs (including B <-> C directly!)
       const bToC = nodeB.cfg.peers.find((p) => p.nodeId === "node-c")!;
@@ -336,5 +348,92 @@ describe("v0.3: Zero-Key Auto-Mesh, Security Checks, 3-Node Full Mesh & Write Le
         ),
       (err: unknown) => err instanceof MeshProtocolError && err.code === "LOOP_DETECTED",
     );
+  });
+
+  it("enforces strict peer resolution, migrates mcp_config.json to single agy-mesh router, and installs /peer skill", () => {
+    const cfg = createDefaultConfig({
+      nodeId: "node-a",
+      bindHost: "127.0.0.1",
+      port: 8765,
+      agyPath: "agy",
+      os: "windows",
+    });
+    cfg.peers.push({
+      nodeId: "node-b",
+      url: "http://100.64.0.11:8765/mcp",
+      token: "am_valid_token_1234567890",
+      os: "linux",
+      addedAt: new Date().toISOString(),
+    });
+
+    const okExact = resolvePeerStrict(cfg, "node-b");
+    assert.equal(okExact.ok, true);
+    const okPrefixed = resolvePeerStrict(cfg, "peer-node-b");
+    assert.equal(okPrefixed.ok, true);
+
+    // Unknown peer is NEVER silently rerouted to node-b
+    const unknown = resolvePeerStrict(cfg, "node-missing");
+    assert.equal(unknown.ok, false);
+    if (!unknown.ok) {
+      assert.ok(unknown.errorText.includes("unknown_peer"));
+      assert.ok(unknown.errorText.includes("node-b"));
+    }
+
+    // mcp_config migration removes legacy agy-mesh peer-* entries while keeping unrelated user MCPs
+    const mcpPath = path.join(tmpBase, "router-mcp", "mcp_config.json");
+    fs.mkdirSync(path.dirname(mcpPath), { recursive: true });
+    fs.writeFileSync(
+      mcpPath,
+      JSON.stringify(
+        {
+          mcpServers: {
+            "peer-node-b": {
+              command: process.execPath,
+              args: ["/opt/agy-mesh/dist/src/cli.js", "peer", "--peer", "node-b"],
+            },
+            "custom-user-mcp": {
+              command: "custom-bin",
+              args: ["--serve"],
+            },
+          },
+        },
+        null,
+        2,
+      ),
+      "utf8",
+    );
+
+    const mig1 = upsertUnifiedRouterInAgyMcpConfig({
+      mcpConfigPath: mcpPath,
+      cliScriptPath: "/opt/agy-mesh/dist/src/cli.js",
+      removeLegacyPeerEntries: true,
+    });
+    assert.equal(mig1.changed, true);
+    assert.deepEqual(mig1.removedLegacyEntries, ["peer-node-b"]);
+
+    const parsedMcp = JSON.parse(fs.readFileSync(mcpPath, "utf8")) as {
+      mcpServers: Record<string, unknown>;
+    };
+    assert.ok("agy-mesh" in parsedMcp.mcpServers);
+    assert.ok("custom-user-mcp" in parsedMcp.mcpServers);
+    assert.ok(!("peer-node-b" in parsedMcp.mcpServers));
+
+    // Second call is an exact zero-write no-op (no churn for agy --resume)
+    const mig2 = upsertUnifiedRouterInAgyMcpConfig({
+      mcpConfigPath: mcpPath,
+      cliScriptPath: "/opt/agy-mesh/dist/src/cli.js",
+      removeLegacyPeerEntries: true,
+    });
+    assert.equal(mig2.changed, false);
+
+    // Global /peer skill installs cleanly without touching GEMINI.md
+    const skillsDir = path.join(tmpBase, "router-skills");
+    const sk1 = installPeerSkillInAgyConfig(skillsDir);
+    assert.equal(sk1.changed, true);
+    const skillText = fs.readFileSync(sk1.skillFile, "utf8");
+    assert.ok(skillText.includes("name: peer"));
+    assert.ok(skillText.includes("agy-mesh/mesh_peers"));
+    const sk2 = installPeerSkillInAgyConfig(skillsDir);
+    assert.equal(sk2.changed, false);
   });
 });

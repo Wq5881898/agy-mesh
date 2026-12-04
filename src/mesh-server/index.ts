@@ -22,7 +22,10 @@ import {
   type DiscoveredNode,
   type TailscalePeerVerificationResult,
 } from "../cli-ops/discover.js";
-import { upsertPeerInAgyMcpConfig } from "../cli-ops/mcp-config.js";
+import {
+  upsertPeerInAgyMcpConfig,
+  upsertUnifiedRouterInAgyMcpConfig,
+} from "../cli-ops/mcp-config.js";
 import { getAgyMeshPaths } from "../config/paths.js";
 import {
   generateNodeToken,
@@ -735,10 +738,10 @@ export class MeshServer {
         saveNodeConfig(this.configFile, this.config);
       }
       if (this.updateAgyMcpConfigOnPair) {
-        upsertPeerInAgyMcpConfig({
+        upsertUnifiedRouterInAgyMcpConfig({
           mcpConfigPath: this.mcpConfigPath,
-          peerNodeId,
           cliScriptPath: this.cliScriptPath,
+          removeLegacyPeerEntries: false,
         });
       }
 
