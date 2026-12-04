@@ -12,6 +12,7 @@ export interface AgyMeshPaths {
   tasksDir: string;
   agyGlobalMcpConfig: string;
   agyGlobalSkillsDir: string;
+  agyGlobalHooksFile: string;
 }
 
 export function getAgyMeshPaths(override?: {
@@ -49,5 +50,6 @@ export function getAgyMeshPaths(override?: {
     tasksDir: path.join(stateDir, "tasks"),
     agyGlobalMcpConfig: path.join(home, ".gemini", "config", "mcp_config.json"),
     agyGlobalSkillsDir: path.join(home, ".gemini", "config", "skills"),
+    agyGlobalHooksFile: path.join(home, ".gemini", "config", "hooks.json"),
   };
 }

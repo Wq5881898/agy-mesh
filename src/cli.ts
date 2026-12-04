@@ -11,6 +11,7 @@ import {
   pairOverSsh,
   pairWithRemoteCode,
 } from "./cli-ops/pair.js";
+import { runPeerPreInvocationHookCli } from "./cli-ops/peer-hook.js";
 import {
   getServiceStatus,
   installService,
@@ -69,6 +70,8 @@ Runtime & Monitoring:
       Start bidirectional Streamable HTTP MCP server + /health + /status + 127.0.0.1/ui
   router
       Run unified dynamic MCP router over stdio (registered once as "agy-mesh" in mcp_config.json)
+  peer-hook
+      Run zero-LLM PreInvocation hook handler for instant /peer listing & validation (hooks.json)
   peer --peer <node-id> [--root-task <id> --parent-task <id> --ancestors <a,b> --deadline <ms>]
       Run single-peer stdio MCP client bridge (used for scoped reverse callbacks in ACP tasks)
   status
@@ -135,7 +138,10 @@ async function main(): Promise<void> {
       `  Policy   : allowAnyWorkspace=${Boolean(res.config.allowAnyWorkspace)}, autoApproveAllPermissions=${Boolean(res.config.autoApproveAllPermissions)}`,
     );
     console.log(`  MCP      : unified router "agy-mesh" -> ${res.mcpRouterRegistered}`);
-    console.log(`  Skill    : /peer -> ${res.peerSkillInstalled}`);
+    console.log(
+      `  Skills   : /peer${res.peerSkillAliases.length > 0 ? `, ${res.peerSkillAliases.join(", ")}` : ""} -> ${res.peerSkillInstalled}`,
+    );
+    console.log(`  Hook     : agy-mesh-peer (PreInvocation) -> ${res.peerHookInstalled}`);
     if (res.firewall.status === "created" || res.firewall.status === "ok") {
       console.log(`  Firewall : ${res.firewall.detail}`);
     } else if (res.firewall.status === "needs_admin") {
@@ -320,6 +326,12 @@ async function main(): Promise<void> {
   if (cmd === "router") {
     const paths = getAgyMeshPaths();
     await startMeshRouterStdioProxy({ configFile: paths.configFile });
+    return;
+  }
+
+  if (cmd === "peer-hook") {
+    const paths = getAgyMeshPaths();
+    await runPeerPreInvocationHookCli(paths.configFile);
     return;
   }
 

@@ -1,7 +1,11 @@
+import path from "node:path";
 import { generateNodeToken, hashNodeToken, saveNodeConfig } from "../config/store.js";
 import { detectNodeOs, type NodeConfig, type NodeOs } from "../types.js";
 import { discoverTailscaleMeshNodes, type DiscoveredNode } from "./discover.js";
-import { upsertUnifiedRouterInAgyMcpConfig } from "./mcp-config.js";
+import {
+  syncPeerSkillsInAgyConfig,
+  upsertUnifiedRouterInAgyMcpConfig,
+} from "./mcp-config.js";
 
 export interface AutoJoinOutcome {
   peerNodeId: string;
@@ -146,6 +150,10 @@ export async function requestAutoJoinPeer(params: {
         mcpConfigPath: params.mcpConfigPath,
         cliScriptPath: params.cliScriptPath,
         removeLegacyPeerEntries: false,
+      });
+      syncPeerSkillsInAgyConfig({
+        skillsDir: path.join(path.dirname(params.mcpConfigPath), "skills"),
+        peers: params.selfConfig.peers,
       });
     }
 

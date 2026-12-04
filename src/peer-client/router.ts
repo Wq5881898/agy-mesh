@@ -83,6 +83,7 @@ export function resolvePeerStrict(
 export async function probeLiveMeshPeers(
   config: NodeConfig,
   checkOnline = true,
+  timeoutMs = 3500,
 ): Promise<{ selfNodeId: string; peers: LivePeerSummary[] }> {
   const peers = await Promise.all(
     config.peers.map(async (peer): Promise<LivePeerSummary> => {
@@ -100,7 +101,7 @@ export async function probeLiveMeshPeers(
       }
       const statusUrl = peer.url.replace(/\/mcp\/?$/, "/status");
       const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), 3500);
+      const timer = setTimeout(() => ctrl.abort(), timeoutMs);
       try {
         const res = await fetch(statusUrl, {
           headers: { Authorization: `Bearer ${peer.token}` },

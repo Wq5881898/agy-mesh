@@ -23,6 +23,7 @@ import {
   type TailscalePeerVerificationResult,
 } from "../cli-ops/discover.js";
 import {
+  syncPeerSkillsInAgyConfig,
   upsertPeerInAgyMcpConfig,
   upsertUnifiedRouterInAgyMcpConfig,
 } from "../cli-ops/mcp-config.js";
@@ -742,6 +743,10 @@ export class MeshServer {
           mcpConfigPath: this.mcpConfigPath,
           cliScriptPath: this.cliScriptPath,
           removeLegacyPeerEntries: false,
+        });
+        syncPeerSkillsInAgyConfig({
+          skillsDir: path.join(path.dirname(this.mcpConfigPath), "skills"),
+          peers: this.config.peers,
         });
       }
 

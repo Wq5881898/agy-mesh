@@ -5,7 +5,8 @@ import type { NodeConfig } from "../types.js";
 import type { AutoJoinOutcome } from "./auto-mesh.js";
 import { runInit } from "./init.js";
 import {
-  installPeerSkillInAgyConfig,
+  syncPeerSkillsInAgyConfig,
+  upsertPeerHookInAgyConfig,
   upsertUnifiedRouterInAgyMcpConfig,
 } from "./mcp-config.js";
 import { collectMeshStatus, formatStatusTable } from "./monitor.js";
@@ -33,6 +34,8 @@ export interface UpResult {
   initializedNew: boolean;
   mcpRouterRegistered: string;
   peerSkillInstalled: string;
+  peerSkillAliases: string[];
+  peerHookInstalled: string;
   firewall: FirewallCheckResult;
   serviceDetail?: string;
   serviceHealthy?: boolean;
@@ -122,7 +125,14 @@ export async function runUp(options: UpOptions): Promise<UpResult> {
     cliScriptPath: options.cliScriptPath,
     removeLegacyPeerEntries: true,
   });
-  const skillRes = installPeerSkillInAgyConfig(paths.agyGlobalSkillsDir);
+  let skillRes = syncPeerSkillsInAgyConfig({
+    skillsDir: paths.agyGlobalSkillsDir,
+    peers: config.peers,
+  });
+  const hookRes = upsertPeerHookInAgyConfig({
+    hooksFile: paths.agyGlobalHooksFile,
+    cliScriptPath: options.cliScriptPath,
+  });
 
   const firewall = await ensureWindowsTailscaleFirewall(config.port);
 
@@ -145,6 +155,13 @@ export async function runUp(options: UpOptions): Promise<UpResult> {
     serviceHealthy = started.healthy;
     if (started.healthy) {
       reconcileOutcomes = await triggerDaemonAutoReconcile(config);
+      if (fs.existsSync(paths.configFile)) {
+        config = loadNodeConfig(paths.configFile);
+        skillRes = syncPeerSkillsInAgyConfig({
+          skillsDir: paths.agyGlobalSkillsDir,
+          peers: config.peers,
+        });
+      }
     }
   }
 
@@ -156,7 +173,9 @@ export async function runUp(options: UpOptions): Promise<UpResult> {
     config,
     initializedNew,
     mcpRouterRegistered: mcpRes.mcpConfigPath,
-    peerSkillInstalled: skillRes.skillFile,
+    peerSkillInstalled: skillRes.baseSkillFile,
+    peerSkillAliases: skillRes.peerSkills.map((p) => `/${p.skillName}`),
+    peerHookInstalled: hookRes.hooksFile,
     firewall,
     serviceDetail,
     serviceHealthy,

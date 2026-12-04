@@ -10,9 +10,14 @@ import {
   type DiscoveredNode,
 } from "../src/cli-ops/discover.js";
 import {
+  buildPeerHookCommand,
   installPeerSkillInAgyConfig,
+  syncPeerSkillsInAgyConfig,
+  toPeerSkillName,
+  upsertPeerHookInAgyConfig,
   upsertUnifiedRouterInAgyMcpConfig,
 } from "../src/cli-ops/mcp-config.js";
+import { handlePeerPreInvocationHook } from "../src/cli-ops/peer-hook.js";
 import { createDefaultConfig, saveNodeConfig } from "../src/config/store.js";
 import { HostOps } from "../src/host-ops/index.js";
 import { LoopGuard, MeshProtocolError, MeshServer } from "../src/mesh-server/index.js";
@@ -435,5 +440,178 @@ describe("v0.3: Zero-Key Auto-Mesh, Security Checks, 3-Node Full Mesh & Write Le
     assert.ok(skillText.includes("agy-mesh/mesh_peers"));
     const sk2 = installPeerSkillInAgyConfig(skillsDir);
     assert.equal(sk2.changed, false);
+  });
+
+  it("syncs per-peer Tab-completable skills, merges hooks.json safely, and handles zero-LLM PreInvocation hook", async () => {
+    const skillsDir = path.join(tmpBase, "tab-skills");
+    // Pre-create an unrelated user-authored skill whose name happens to start with peer-
+    const customSkillDir = path.join(skillsDir, "peer-custom-user");
+    fs.mkdirSync(customSkillDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(customSkillDir, "SKILL.md"),
+      "---\nname: peer-custom-user\ndescription: User skill\n---\nKeep me.\n",
+      "utf8",
+    );
+
+    const peersInitial = [
+      {
+        nodeId: "node-alpha",
+        url: "http://100.64.0.21:8765/mcp",
+        token: "am_tok_alpha_1234567890",
+        os: "linux" as const,
+        addedAt: new Date().toISOString(),
+      },
+      {
+        nodeId: "Win_Box",
+        url: "http://100.64.0.22:8765/mcp",
+        token: "am_tok_win_1234567890",
+        os: "windows" as const,
+        addedAt: new Date().toISOString(),
+      },
+    ];
+
+    assert.equal(toPeerSkillName("Win_Box"), "peer-win-box");
+
+    const sync1 = syncPeerSkillsInAgyConfig({ skillsDir, peers: peersInitial });
+    assert.equal(sync1.changed, true);
+    assert.deepEqual(
+      sync1.peerSkills.map((p) => p.skillName),
+      ["peer-node-alpha", "peer-win-box"],
+    );
+    assert.ok(fs.readFileSync(path.join(skillsDir, "peer-node-alpha", "SKILL.md"), "utf8").includes('peer="node-alpha"'));
+    assert.ok(fs.readFileSync(path.join(skillsDir, "peer-win-box", "SKILL.md"), "utf8").includes('peer="Win_Box"'));
+
+    // Removing Win_Box prunes only managed peer-win-box while keeping user-authored peer-custom-user
+    const sync2 = syncPeerSkillsInAgyConfig({ skillsDir, peers: [peersInitial[0]!] });
+    assert.equal(sync2.changed, true);
+    assert.deepEqual(sync2.removedSkills, ["peer-win-box"]);
+    assert.equal(fs.existsSync(path.join(skillsDir, "peer-win-box")), false);
+    assert.equal(fs.existsSync(path.join(customSkillDir, "SKILL.md")), true);
+
+    // hooks.json preserves existing user hooks and merges agy-mesh-peer idempotently
+    const hooksFile = path.join(tmpBase, "hooks", "hooks.json");
+    fs.mkdirSync(path.dirname(hooksFile), { recursive: true });
+    fs.writeFileSync(
+      hooksFile,
+      JSON.stringify({ "user-lint": { PostToolUse: [] } }, null, 2),
+      "utf8",
+    );
+    const hk1 = upsertPeerHookInAgyConfig({
+      hooksFile,
+      cliScriptPath: "/opt/agy-mesh/dist/src/cli.js",
+      nodeExecutable: "/usr/bin/node",
+      platform: "linux",
+    });
+    assert.equal(hk1.changed, true);
+    const parsedHooks = JSON.parse(fs.readFileSync(hooksFile, "utf8")) as Record<string, unknown>;
+    assert.ok("user-lint" in parsedHooks);
+    assert.ok("agy-mesh-peer" in parsedHooks);
+    const hk2 = upsertPeerHookInAgyConfig({
+      hooksFile,
+      cliScriptPath: "/opt/agy-mesh/dist/src/cli.js",
+      nodeExecutable: "/usr/bin/node",
+      platform: "linux",
+    });
+    assert.equal(hk2.changed, false);
+
+    // Windows cmd /c quoting uses `call "..." "..."` pointing to zero-dep peer-hook-bin.js
+    const winCmd = buildPeerHookCommand({
+      cliScriptPath: "C:\\Program Files\\agy-mesh\\dist\\src\\cli.js",
+      nodeExecutable: "C:\\Program Files\\nodejs\\node.exe",
+      platform: "win32",
+    });
+    assert.ok(winCmd.startsWith('call "C:\\Program Files\\nodejs\\node.exe" '));
+    assert.ok(winCmd.endsWith('peer-hook-bin.js"'));
+
+    // PreInvocation hook behavior (zero-LLM instant listing & validation)
+    const cfgFile = path.join(tmpBase, "hook-cfg", "config.json");
+    const cfg = createDefaultConfig({
+      nodeId: "node-main",
+      bindHost: "127.0.0.1",
+      port: 8765,
+      agyPath: "agy",
+      os: "windows",
+    });
+    cfg.peers.push(...peersInitial);
+    saveNodeConfig(cfgFile, cfg);
+
+    const mockProbe = async (c: typeof cfg) =>
+      c.peers.map((p) => ({
+        nodeId: p.nodeId,
+        os: p.os ?? "unknown",
+        url: p.url,
+        online: true,
+        busy: false,
+        activeTasks: 0,
+        maxSlots: 1,
+        detail: "IDLE 0/1",
+      }));
+
+    // 1. Normal user prompt -> empty pass-through
+    assert.deepEqual(
+      await handlePeerPreInvocationHook(
+        { invocationNum: 1, lastUserInput: "fix the unit tests" },
+        { configFile: cfgFile, probePeersFn: mockProbe },
+      ),
+      {},
+    );
+
+    // 2. Subsequent invocation in same turn -> empty pass-through (no loop)
+    assert.deepEqual(
+      await handlePeerPreInvocationHook(
+        { invocationNum: 2, lastUserInput: "/peer" },
+        { configFile: cfgFile, probePeersFn: mockProbe },
+      ),
+      {},
+    );
+
+    // 3. Bare `/peer` -> instant terminate with user_markdown table (0 LLM calls)
+    const bareRes = await handlePeerPreInvocationHook(
+      { invocationNum: 1, lastUserInput: "/peer" },
+      { configFile: cfgFile, probePeersFn: mockProbe },
+    );
+    assert.equal(bareRes.terminationBehavior, "terminate");
+    const bareMd = String(bareRes.injectSteps?.[0]?.systemMessage?.metadata?.user_markdown ?? "");
+    assert.ok(bareMd.includes("/peer-node-alpha"));
+    assert.ok(bareMd.includes("/peer-win-box"));
+
+    // 4. Bare `/peer-node-alpha` -> instant status card (0 LLM calls)
+    const bareAliasRes = await handlePeerPreInvocationHook(
+      { invocationNum: 1, lastUserInput: "/peer-node-alpha" },
+      { configFile: cfgFile, probePeersFn: mockProbe },
+    );
+    assert.equal(bareAliasRes.terminationBehavior, "terminate");
+    const aliasMd = String(bareAliasRes.injectSteps?.[0]?.systemMessage?.metadata?.user_markdown ?? "");
+    assert.ok(aliasMd.includes("node-alpha"));
+
+    // 5. Typo `/peer 999 check logs` and `/peer-999 check logs` -> instant terminate (0 LLM calls)
+    const badSpaceRes = await handlePeerPreInvocationHook(
+      { invocationNum: 1, lastUserInput: "/peer 999 check logs" },
+      { configFile: cfgFile, probePeersFn: mockProbe },
+    );
+    assert.equal(badSpaceRes.terminationBehavior, "terminate");
+    const badAliasRes = await handlePeerPreInvocationHook(
+      { invocationNum: 1, lastUserInput: "/peer-999 check logs" },
+      { configFile: cfgFile, probePeersFn: mockProbe },
+    );
+    assert.equal(badAliasRes.terminationBehavior, "terminate");
+
+    // 6. Valid `/peer-win-box run build` -> passes through with strict validated peer="Win_Box"
+    const validRes = await handlePeerPreInvocationHook(
+      { invocationNum: 1, lastUserInput: "/peer-win-box run build" },
+      { configFile: cfgFile, probePeersFn: mockProbe },
+    );
+    assert.equal(validRes.terminationBehavior, undefined);
+    const validMsg = validRes.injectSteps?.[0]?.systemMessage?.systemMessage ?? "";
+    assert.ok(validMsg.includes('peer="Win_Box"'));
+
+    // 7. Natural-language `/peer 帮我检查日志` -> passes through with pre-injected live peers
+    const nlRes = await handlePeerPreInvocationHook(
+      { invocationNum: 1, lastUserInput: "/peer 帮我检查日志" },
+      { configFile: cfgFile, probePeersFn: mockProbe },
+    );
+    assert.equal(nlRes.terminationBehavior, undefined);
+    const nlMsg = nlRes.injectSteps?.[0]?.systemMessage?.systemMessage ?? "";
+    assert.ok(nlMsg.includes("node-alpha") && nlMsg.includes("Win_Box"));
   });
 });
