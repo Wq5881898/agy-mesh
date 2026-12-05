@@ -160,6 +160,7 @@ export class ActivityWatchdog {
   private readonly onIdleTimeout: () => void;
   private timer: NodeJS.Timeout | null = null;
   private fired = false;
+  private suspended = false;
 
   constructor(idleTimeoutMs: number, onIdleTimeout: () => void) {
     this.idleTimeoutMs = idleTimeoutMs;
@@ -167,13 +168,38 @@ export class ActivityWatchdog {
   }
 
   start(): void {
+    this.suspended = false;
     this.reset();
   }
 
   touch(): void {
-    if (!this.fired) {
+    if (!this.fired && !this.suspended) {
       this.reset();
     }
+  }
+
+  /**
+   * Temporarily pauses idle timeout firing (e.g., while an in-progress tool call or a `schedule`
+   * timer wait is active). The outer total task timeout still enforces the hard upper bound.
+   */
+  suspend(): void {
+    if (this.fired || this.suspended) {
+      return;
+    }
+    this.suspended = true;
+    this.stop();
+  }
+
+  resume(): void {
+    if (this.fired || !this.suspended) {
+      return;
+    }
+    this.suspended = false;
+    this.reset();
+  }
+
+  isSuspended(): boolean {
+    return this.suspended;
   }
 
   stop(): void {
@@ -346,6 +372,8 @@ export class AcpRunner {
     let graceTimer: NodeJS.Timeout | null = null;
     const toolEvents: string[] = [];
     const toolEventIdxByCallId = new Map<string, number>();
+    const activeToolCalls = new Set<string>();
+    let waitingOnSchedule = false;
 
     const cleanupSubprocess = async (): Promise<void> => {
       if (cleanedUp) {
@@ -486,6 +514,33 @@ export class AcpRunner {
                   toolEventIdxByCallId.set(toolCallId, idx);
                 }
               }
+
+              const callKey = toolCallId || title;
+              const normalizedStatus = status.toLowerCase();
+              const isTerminalTool =
+                normalizedStatus === "completed" ||
+                normalizedStatus === "failed" ||
+                normalizedStatus === "cancelled";
+              const isScheduleTool = /\bschedule\b/i.test(title);
+
+              if (isTerminalTool) {
+                activeToolCalls.delete(callKey);
+                if (isScheduleTool && normalizedStatus === "completed") {
+                  waitingOnSchedule = true;
+                }
+              } else {
+                activeToolCalls.add(callKey);
+                if (!isScheduleTool) {
+                  waitingOnSchedule = false;
+                }
+              }
+
+              if (activeToolCalls.size > 0 || waitingOnSchedule) {
+                watchdog.suspend();
+              } else {
+                watchdog.resume();
+              }
+
               request.onProgress?.({
                 kind: "tool",
                 summary: label,

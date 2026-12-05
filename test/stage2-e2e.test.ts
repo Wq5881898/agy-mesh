@@ -28,7 +28,9 @@ function createMockAcpAgent(
     | "ungranted_mcp_tool"
     | "hang"
     | "slow_cancel"
-    | "finishing_text_near_timeout",
+    | "finishing_text_near_timeout"
+    | "schedule_wait"
+    | "long_in_progress_tool",
 ): acp.AgentApp {
   return acp
     .agent({ name: "mock-agy" })
@@ -133,6 +135,59 @@ function createMockAcpAgent(
           update: {
             sessionUpdate: "agent_message_chunk",
             content: { type: "text", text: " DONE." },
+          },
+        });
+        return { stopReason: "end_turn" };
+      }
+
+      if (behavior === "schedule_wait") {
+        await ctx.client.notify(acp.methods.client.session.update, {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "tool_call",
+            toolCallId: "tc_sched",
+            title: "Run schedule",
+            status: "completed",
+          },
+        });
+        // Stay completely silent longer than idleWatchdogSeconds (simulating 30m timer wait)
+        await new Promise((r) => setTimeout(r, 320));
+        await ctx.client.notify(acp.methods.client.session.update, {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "SCHEDULE_TIMER_WOKE_AND_COMPLETED" },
+          },
+        });
+        return { stopReason: "end_turn" };
+      }
+
+      if (behavior === "long_in_progress_tool") {
+        await ctx.client.notify(acp.methods.client.session.update, {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "tool_call",
+            toolCallId: "tc_long_cmd",
+            title: "MCP Tool host_run_command",
+            status: "in_progress",
+          },
+        });
+        // Stay silent while tool is actively running longer than idleWatchdogSeconds
+        await new Promise((r) => setTimeout(r, 320));
+        await ctx.client.notify(acp.methods.client.session.update, {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "tc_long_cmd",
+            title: "MCP Tool host_run_command",
+            status: "completed",
+          },
+        });
+        await ctx.client.notify(acp.methods.client.session.update, {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "LONG_TOOL_COMPLETED" },
           },
         });
         return { stopReason: "end_turn" };
@@ -321,6 +376,33 @@ describe("Stage 2: ACP Runner & Error Classification", () => {
     });
     assert.equal(out.status, "completed");
     assert.equal(out.summary, "Almost done writing final report... DONE.");
+  });
+
+  it("suspends idle watchdog during schedule timer waits and long in-progress tool calls", async () => {
+    const runner = new AcpRunner({ agyPath: "agy" });
+    const schedOut = await runner.run({
+      taskId: "t_sched_wait",
+      cwd: process.cwd(),
+      prompt: "Wait for scheduled timer",
+      mode: "accept-edits",
+      timeoutSeconds: 10,
+      idleWatchdogSeconds: 0.12,
+      inProcessAgent: createMockAcpAgent("schedule_wait"),
+    });
+    assert.equal(schedOut.status, "completed");
+    assert.equal(schedOut.summary, "SCHEDULE_TIMER_WOKE_AND_COMPLETED");
+
+    const longToolOut = await runner.run({
+      taskId: "t_long_tool",
+      cwd: process.cwd(),
+      prompt: "Run long command",
+      mode: "accept-edits",
+      timeoutSeconds: 10,
+      idleWatchdogSeconds: 0.12,
+      inProcessAgent: createMockAcpAgent("long_in_progress_tool"),
+    });
+    assert.equal(longToolOut.status, "completed");
+    assert.equal(longToolOut.summary, "LONG_TOOL_COMPLETED");
   });
 });
 

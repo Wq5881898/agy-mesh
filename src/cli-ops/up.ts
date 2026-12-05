@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import { getAgyMeshPaths } from "../config/paths.js";
 import { loadNodeConfig, saveNodeConfig } from "../config/store.js";
-import type { NodeConfig } from "../types.js";
+import { LIMITS, type NodeConfig } from "../types.js";
 import type { AutoJoinOutcome } from "./auto-mesh.js";
 import { runInit } from "./init.js";
 import {
@@ -91,6 +91,10 @@ export async function runUp(options: UpOptions): Promise<UpResult> {
     }
     if (config.autoApproveAllPermissions === undefined) {
       config.autoApproveAllPermissions = true;
+      dirty = true;
+    }
+    if (config.watchdogIdleSeconds === 300) {
+      config.watchdogIdleSeconds = LIMITS.DEFAULT_WATCHDOG_IDLE_SECONDS;
       dirty = true;
     }
     if (options.nodeId && options.nodeId !== config.nodeId) {

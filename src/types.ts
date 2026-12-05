@@ -125,7 +125,7 @@ export const LIMITS = {
   /** Recommended peer MCP timeoutSeconds. */
   PEER_MCP_TIMEOUT_SECONDS: 180,
   /** Default ACP stream idle watchdog timeout (seconds). */
-  DEFAULT_WATCHDOG_IDLE_SECONDS: 300,
+  DEFAULT_WATCHDOG_IDLE_SECONDS: 900,
   /** Default max file read size for host_read (64 KiB, prevents blowing remote context). */
   HOST_READ_MAX_BYTES: 64 * 1024,
   /** Default max lines returned by host_read when endLine is omitted. */
