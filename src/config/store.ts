@@ -15,6 +15,15 @@ export const WorkspaceSchema = z.object({
   description: z.string().max(240).optional(),
 });
 
+export const PeerSshTunnelSchema = z.object({
+  sshTarget: z.string().min(1).max(200),
+  sshPort: z.number().int().min(1).max(65535).optional(),
+  localPort: z.number().int().min(1024).max(65535),
+  remotePort: z.number().int().min(1024).max(65535).optional(),
+  reversePort: z.number().int().min(1024).max(65535).optional(),
+  idleCloseSeconds: z.number().int().min(1).max(600).optional(),
+});
+
 export const PeerSchema = z.object({
   nodeId: z
     .string()
@@ -25,6 +34,7 @@ export const PeerSchema = z.object({
   token: z.string().min(16),
   os: z.enum(["windows", "linux", "darwin", "other"]).optional(),
   capabilities: z.array(z.string()).optional(),
+  sshTunnel: PeerSshTunnelSchema.optional(),
   addedAt: z.string(),
 });
 

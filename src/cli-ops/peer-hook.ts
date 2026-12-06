@@ -119,6 +119,18 @@ function terminateWithMarkdown(markdown: string): PreInvocationHookOutput {
 async function probePeersFast(config: NodeConfig, timeoutMs: number): Promise<LivePeerSummary[]> {
   return Promise.all(
     config.peers.map(async (peer): Promise<LivePeerSummary> => {
+      if (peer.sshTunnel) {
+        return {
+          nodeId: peer.nodeId,
+          os: peer.os ?? "unknown",
+          url: peer.url,
+          online: true,
+          busy: false,
+          activeTasks: 0,
+          maxSlots: 1,
+          detail: "STANDBY (on-demand SSH)",
+        };
+      }
       const statusUrl = peer.url.replace(/\/mcp\/?$/, "/status");
       const ctrl = new AbortController();
       const timer = setTimeout(() => ctrl.abort(), timeoutMs);

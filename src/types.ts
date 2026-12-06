@@ -40,12 +40,28 @@ export interface WorkspaceDefinition {
   description?: string;
 }
 
+export interface PeerSshTunnelConfig {
+  /** SSH target, e.g. `user@203.0.113.10` or an ~/.ssh/config host alias. */
+  sshTarget: string;
+  /** Optional custom SSH port (default 22). */
+  sshPort?: number;
+  /** Local loopback port forwarded to remote agy-mesh (127.0.0.1:<localPort> -> 127.0.0.1:<remotePort>). */
+  localPort: number;
+  /** Remote agy-mesh loopback port on the VPS (default 8765). */
+  remotePort?: number;
+  /** Optional ephemeral reverse loopback port on the VPS back to this node's mesh server (for bidirectional delegation while task is active). */
+  reversePort?: number;
+  /** Seconds of idle time before auto-closing the tunnel after non-task calls (default 15). */
+  idleCloseSeconds?: number;
+}
+
 export interface PeerDefinition {
   nodeId: string;
   url: string;
   token: string;
   os?: NodeOs;
   capabilities?: string[];
+  sshTunnel?: PeerSshTunnelConfig;
   addedAt: string;
 }
 

@@ -17,11 +17,13 @@ import {
   upsertPeerHookInAgyConfig,
   upsertUnifiedRouterInAgyMcpConfig,
 } from "../src/cli-ops/mcp-config.js";
+import { addPeerFromPairingString, issuePairingForCaller } from "../src/cli-ops/pair.js";
 import { handlePeerPreInvocationHook } from "../src/cli-ops/peer-hook.js";
-import { createDefaultConfig, saveNodeConfig } from "../src/config/store.js";
+import { createDefaultConfig, loadNodeConfig, saveNodeConfig } from "../src/config/store.js";
 import { HostOps } from "../src/host-ops/index.js";
 import { LoopGuard, MeshProtocolError, MeshServer } from "../src/mesh-server/index.js";
 import { probeLiveMeshPeers, resolvePeerStrict } from "../src/peer-client/router.js";
+import { buildSshTunnelArgs, SshTunnelManager } from "../src/peer-client/ssh-tunnel.js";
 import type { AuditEntry } from "../src/types.js";
 import { WorkspaceGuard, WorkspaceGuardError } from "../src/workspace-guard/index.js";
 
@@ -613,5 +615,121 @@ describe("v0.3: Zero-Key Auto-Mesh, Security Checks, 3-Node Full Mesh & Write Le
     assert.equal(nlRes.terminationBehavior, undefined);
     const nlMsg = nlRes.injectSteps?.[0]?.systemMessage?.systemMessage ?? "";
     assert.ok(nlMsg.includes("node-alpha") && nlMsg.includes("Win_Box"));
+  });
+
+  it("supports JIT ephemeral SSH tunnels: STANDBY when idle, auto plug-in on task, immediate unplug on terminal, and clean re-plug on recurring cron", async () => {
+    const tunnelCfg = {
+      sshTarget: "deploy@203.0.113.10",
+      sshPort: 2222,
+      localPort: 18765,
+      remotePort: 8765,
+      reversePort: 18766,
+      idleCloseSeconds: 1,
+    };
+
+    const args = buildSshTunnelArgs(tunnelCfg, { bindHost: "100.64.0.10", port: 8765 });
+    assert.ok(args.includes("ForwardAgent=no"));
+    assert.ok(args.includes("ForwardX11=no"));
+    assert.ok(args.includes("ExitOnForwardFailure=yes"));
+    assert.ok(args.includes("127.0.0.1:18765:127.0.0.1:8765"));
+    assert.ok(args.includes("127.0.0.1:18766:100.64.0.10:8765"));
+    assert.equal(args[args.length - 1], "deploy@203.0.113.10");
+
+    // 0.0.0.0 bindHost maps cleanly to 127.0.0.1 for -R target
+    const argsWildcard = buildSshTunnelArgs(tunnelCfg, { bindHost: "0.0.0.0", port: 8765 });
+    assert.ok(argsWildcard.includes("127.0.0.1:18766:127.0.0.1:8765"));
+
+    let spawnCount = 0;
+    let killCount = 0;
+    const disconnects: string[] = [];
+
+    const mgr = new SshTunnelManager({
+      onDisconnect: (id) => disconnects.push(id),
+      spawnFn: () => {
+        spawnCount += 1;
+        return {
+          pid: 9000 + spawnCount,
+          kill: () => {
+            killCount += 1;
+          },
+          onExit: () => undefined,
+        };
+      },
+      waitReadyFn: async () => undefined,
+    });
+
+    // Passive probe keeps tunnel unplugged (STANDBY)
+    const cfg = createDefaultConfig({
+      nodeId: "node-main",
+      bindHost: "100.64.0.10",
+      port: 8765,
+      agyPath: "agy",
+      os: "windows",
+    });
+    cfg.peers.push({
+      nodeId: "vps-box",
+      url: "http://127.0.0.1:18765/mcp",
+      token: "am_vps_token_1234567890",
+      os: "linux",
+      sshTunnel: tunnelCfg,
+      addedAt: new Date().toISOString(),
+    });
+    const probed = await probeLiveMeshPeers(cfg, true, 1000, (id) => mgr.isOpen(id));
+    assert.equal(probed.peers[0]?.detail, "STANDBY (on-demand SSH)");
+    assert.equal(spawnCount, 0);
+    assert.equal(mgr.isOpen("vps-box"), false);
+
+    // Cron Run #1: plug in -> mark active -> stays open -> terminal -> immediate unplug
+    await mgr.ensureConnected("vps-box", tunnelCfg, { bindHost: cfg.bindHost, port: cfg.port });
+    assert.equal(spawnCount, 1);
+    assert.equal(mgr.isOpen("vps-box"), true);
+    mgr.markTaskActive("vps-box", "t_cron_1");
+    mgr.scheduleIdleCloseIfNoTasks("vps-box"); // ignored while task active
+    assert.equal(mgr.isOpen("vps-box"), true);
+    mgr.markTaskDone("vps-box", "t_cron_1");
+    assert.equal(mgr.isOpen("vps-box"), false);
+    assert.equal(killCount, 1);
+    assert.deepEqual(disconnects, ["vps-box"]);
+
+    // Cron Run #2 (20 min later): cleanly re-plugs and unplugs again
+    await mgr.ensureConnected("vps-box", tunnelCfg, { bindHost: cfg.bindHost, port: cfg.port });
+    assert.equal(spawnCount, 2);
+    assert.equal(mgr.isOpen("vps-box"), true);
+    mgr.markTaskActive("vps-box", "t_cron_2");
+    mgr.markTaskDone("vps-box", "t_cron_2");
+    assert.equal(mgr.isOpen("vps-box"), false);
+    assert.equal(killCount, 2);
+    assert.deepEqual(disconnects, ["vps-box", "vps-box"]);
+
+    // pair add --url --ssh-tunnel syncs unified MCP router and /peer-vps-box skill
+    const vpsCfgDir = path.join(tmpBase, "vps-pair-src");
+    const localCfgDir = path.join(tmpBase, "vps-pair-dst");
+    const mcpPath = path.join(tmpBase, "vps-pair-mcp", "mcp_config.json");
+    saveNodeConfig(
+      path.join(vpsCfgDir, "config.json"),
+      createDefaultConfig({
+        nodeId: "vps-box",
+        bindHost: "127.0.0.1",
+        port: 8765,
+        agyPath: "agy",
+        os: "linux",
+      }),
+    );
+    saveNodeConfig(path.join(localCfgDir, "config.json"), { ...cfg, peers: [] });
+    const issued = issuePairingForCaller({ callerNodeId: "node-main", configDir: vpsCfgDir });
+    const added = addPeerFromPairingString({
+      pairingString: issued.pairingString,
+      cliScriptPath: "/opt/agy-mesh/dist/src/cli.js",
+      configDir: localCfgDir,
+      mcpConfigPath: mcpPath,
+      urlOverride: "http://127.0.0.1:18765/mcp",
+      sshTunnel: tunnelCfg,
+    });
+    assert.equal(added.peerNodeId, "vps-box");
+    assert.equal(added.peerUrl, "http://127.0.0.1:18765/mcp");
+    const reloaded = loadNodeConfig(path.join(localCfgDir, "config.json"));
+    assert.equal(reloaded.peers[0]?.sshTunnel?.sshTarget, "deploy@203.0.113.10");
+    assert.equal(reloaded.peers[0]?.sshTunnel?.reversePort, 18766);
+    assert.equal(fs.existsSync(path.join(path.dirname(mcpPath), "skills", "peer-vps-box", "SKILL.md")), true);
   });
 });

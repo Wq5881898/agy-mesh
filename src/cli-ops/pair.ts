@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import path from "node:path";
 import { promisify } from "node:util";
 import { getAgyMeshPaths } from "../config/paths.js";
 import {
@@ -9,8 +10,12 @@ import {
   loadNodeConfig,
   saveNodeConfig,
 } from "../config/store.js";
-import { detectNodeOs, type NodeConfig } from "../types.js";
-import { upsertPeerInAgyMcpConfig } from "./mcp-config.js";
+import { detectNodeOs, type NodeConfig, type PeerSshTunnelConfig } from "../types.js";
+import {
+  syncPeerSkillsInAgyConfig,
+  upsertPeerInAgyMcpConfig,
+  upsertUnifiedRouterInAgyMcpConfig,
+} from "./mcp-config.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -56,6 +61,8 @@ export function addPeerFromPairingString(params: {
   configDir?: string;
   mcpConfigPath?: string;
   skipMcpConfig?: boolean;
+  urlOverride?: string;
+  sshTunnel?: PeerSshTunnelConfig;
 }): {
   peerNodeId: string;
   peerUrl: string;
@@ -70,30 +77,37 @@ export function addPeerFromPairingString(params: {
     throw new Error(`Cannot pair node "${config.nodeId}" with itself.`);
   }
 
+  const finalUrl = params.urlOverride?.trim() || payload.url;
   config.peers = config.peers.filter((p) => p.nodeId !== payload.nodeId);
   config.peers.push({
     nodeId: payload.nodeId,
-    url: payload.url,
+    url: finalUrl,
     token: payload.token,
     os: payload.os,
     capabilities: payload.capabilities,
+    sshTunnel: params.sshTunnel,
     addedAt: new Date().toISOString(),
   });
   saveNodeConfig(paths.configFile, config);
 
   let mcpEntry: string | undefined;
   if (!params.skipMcpConfig) {
-    const updated = upsertPeerInAgyMcpConfig({
-      mcpConfigPath: params.mcpConfigPath ?? paths.agyGlobalMcpConfig,
-      peerNodeId: payload.nodeId,
+    const mcpConfigPath = params.mcpConfigPath ?? paths.agyGlobalMcpConfig;
+    const updated = upsertUnifiedRouterInAgyMcpConfig({
+      mcpConfigPath,
       cliScriptPath: params.cliScriptPath,
+      removeLegacyPeerEntries: false,
     });
-    mcpEntry = `${updated.entryName} -> ${updated.mcpConfigPath}`;
+    syncPeerSkillsInAgyConfig({
+      skillsDir: path.join(path.dirname(mcpConfigPath), "skills"),
+      peers: config.peers,
+    });
+    mcpEntry = `agy-mesh -> ${updated.mcpConfigPath}`;
   }
 
   return {
     peerNodeId: payload.nodeId,
-    peerUrl: payload.url,
+    peerUrl: finalUrl,
     configFile: paths.configFile,
     mcpEntry,
   };

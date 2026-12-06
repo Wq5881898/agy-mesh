@@ -7,6 +7,7 @@ import { z } from "zod";
 import { loadNodeConfig } from "../config/store.js";
 import { LIMITS, type NodeConfig, type PeerDefinition } from "../types.js";
 import { buildOutboundCallChain, loadLocalAttachments } from "./index.js";
+import { SshTunnelManager } from "./ssh-tunnel.js";
 
 const APP_VERSION = "0.2.0";
 
@@ -17,6 +18,15 @@ const IDEMPOTENT_READ_TOOLS = new Set([
   "host_list",
   "host_read",
   "host_grep",
+]);
+
+const TERMINAL_TASK_STATUSES = new Set([
+  "completed",
+  "failed",
+  "timed_out",
+  "cancelled",
+  "needs_approval",
+  "unknown",
 ]);
 
 export interface LivePeerSummary {
@@ -33,6 +43,8 @@ export interface LivePeerSummary {
 
 export interface MeshRouterOptions {
   configFile: string;
+  /** Optional injected SshTunnelManager (used in tests and custom lifecycle control). */
+  tunnelManager?: SshTunnelManager;
 }
 
 interface CachedPeerClient {
@@ -84,9 +96,23 @@ export async function probeLiveMeshPeers(
   config: NodeConfig,
   checkOnline = true,
   timeoutMs = 3500,
+  isTunnelOpen?: (peerNodeId: string) => boolean,
 ): Promise<{ selfNodeId: string; peers: LivePeerSummary[] }> {
   const peers = await Promise.all(
     config.peers.map(async (peer): Promise<LivePeerSummary> => {
+      // Never auto-open an on-demand SSH tunnel just for a passive status listing.
+      if (peer.sshTunnel && !(isTunnelOpen?.(peer.nodeId) ?? false)) {
+        return {
+          nodeId: peer.nodeId,
+          os: peer.os ?? "unknown",
+          url: peer.url,
+          online: true,
+          busy: false,
+          activeTasks: 0,
+          maxSlots: 1,
+          detail: "STANDBY (on-demand SSH)",
+        };
+      }
       if (!checkOnline) {
         return {
           nodeId: peer.nodeId,
@@ -170,6 +196,7 @@ export async function probeLiveMeshPeers(
 export function createMeshRouterMcpServer(options: MeshRouterOptions): {
   server: McpServer;
   closeAllClients: () => Promise<void>;
+  tunnelManager: SshTunnelManager;
 } {
   const clientPool = new Map<string, CachedPeerClient>();
   const connecting = new Map<string, Promise<Client>>();
@@ -186,7 +213,16 @@ export function createMeshRouterMcpServer(options: MeshRouterOptions): {
     await entry.client.close().catch(() => undefined);
   };
 
+  const tunnelManager =
+    options.tunnelManager ??
+    new SshTunnelManager({
+      onDisconnect: (peerNodeId) => {
+        void dropClient(peerNodeId);
+      },
+    });
+
   const closeAllClients = async (): Promise<void> => {
+    tunnelManager.closeAll();
     const entries = Array.from(clientPool.values());
     clientPool.clear();
     await Promise.allSettled(entries.map((e) => e.client.close().catch(() => undefined)));
@@ -252,6 +288,13 @@ export function createMeshRouterMcpServer(options: MeshRouterOptions): {
     const peer = resolved.peer;
     const reqTimeoutMs = LIMITS.PEER_MCP_TIMEOUT_SECONDS * 1000;
 
+    if (peer.sshTunnel) {
+      await tunnelManager.ensureConnected(peer.nodeId, peer.sshTunnel, {
+        bindHost: config.bindHost,
+        port: config.port,
+      });
+    }
+
     const invokeOnce = async () => {
       const client = await getConnectedPeerClient(config.nodeId, peer);
       try {
@@ -276,11 +319,84 @@ export function createMeshRouterMcpServer(options: MeshRouterOptions): {
       }
     };
 
+    const updateTunnelLifecycle = (
+      res: {
+        isError?: boolean;
+        content: Array<
+          | { type: "text"; text: string }
+          | { type: "image"; data: string; mimeType: string }
+        >;
+      },
+    ): void => {
+      if (!peer.sshTunnel) {
+        return;
+      }
+      const firstText = res.content?.find((c): c is { type: "text"; text: string } => c.type === "text")?.text;
+      let parsed: Record<string, unknown> | undefined;
+      if (firstText) {
+        try {
+          const obj = JSON.parse(firstText) as unknown;
+          if (obj && typeof obj === "object" && !Array.isArray(obj)) {
+            parsed = obj as Record<string, unknown>;
+          }
+        } catch {
+          // non-JSON tool response
+        }
+      }
+
+      if (toolName === "task_submit") {
+        const taskId = typeof parsed?.taskId === "string" ? parsed.taskId : undefined;
+        const status = typeof parsed?.status === "string" ? parsed.status : undefined;
+        if (taskId && !parsed?.error) {
+          if (status && TERMINAL_TASK_STATUSES.has(status)) {
+            tunnelManager.markTaskDone(peer.nodeId, taskId);
+          } else {
+            tunnelManager.markTaskActive(peer.nodeId, taskId);
+          }
+        } else {
+          tunnelManager.scheduleIdleCloseIfNoTasks(peer.nodeId);
+        }
+        return;
+      }
+
+      if (toolName === "task_get" || toolName === "task_cancel") {
+        const status = typeof parsed?.status === "string" ? parsed.status : undefined;
+        const taskId =
+          typeof toolArgs.task_id === "string"
+            ? toolArgs.task_id
+            : typeof parsed?.taskId === "string"
+              ? parsed.taskId
+              : "";
+        if (status && TERMINAL_TASK_STATUSES.has(status)) {
+          tunnelManager.markTaskDone(peer.nodeId, taskId);
+        } else if (parsed?.error) {
+          tunnelManager.scheduleIdleCloseIfNoTasks(peer.nodeId);
+        }
+        return;
+      }
+
+      tunnelManager.scheduleIdleCloseIfNoTasks(peer.nodeId);
+    };
+
     try {
-      return await invokeOnce();
+      const res = await invokeOnce();
+      updateTunnelLifecycle(res);
+      return res;
     } catch (err) {
       if (IDEMPOTENT_READ_TOOLS.has(toolName)) {
-        return await invokeOnce();
+        try {
+          const retryRes = await invokeOnce();
+          updateTunnelLifecycle(retryRes);
+          return retryRes;
+        } catch (retryErr) {
+          if (peer.sshTunnel) {
+            tunnelManager.scheduleIdleCloseIfNoTasks(peer.nodeId);
+          }
+          throw retryErr;
+        }
+      }
+      if (peer.sshTunnel) {
+        tunnelManager.scheduleIdleCloseIfNoTasks(peer.nodeId);
       }
       throw err;
     }
@@ -311,7 +427,9 @@ export function createMeshRouterMcpServer(options: MeshRouterOptions): {
     },
     async (args) => {
       const config = loadNodeConfig(options.configFile);
-      const result = await probeLiveMeshPeers(config, args.check_online);
+      const result = await probeLiveMeshPeers(config, args.check_online, 3500, (id) =>
+        tunnelManager.isOpen(id),
+      );
       return {
         content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
       };
@@ -585,7 +703,7 @@ export function createMeshRouterMcpServer(options: MeshRouterOptions): {
     },
   );
 
-  return { server, closeAllClients };
+  return { server, closeAllClients, tunnelManager };
 }
 
 export async function startMeshRouterStdioProxy(options: MeshRouterOptions): Promise<void> {

@@ -1469,7 +1469,7 @@ export class MeshServer {
     const fullPromptParts: string[] = [
       `[Remote Output Rule] You are running as a remote delegated agent for node "${callerNodeId}". The caller is on another machine and CANNOT open local artifact files in your "~/.gemini/.../brain/" directory. Always include your complete report, analysis, and conclusions directly inline in your final response text (or write them to the caller's workspace via host_edit if requested); never hide the main report inside a local artifact file.`,
     ];
-    if (args.grant_host_ops !== "none" && args.caller_workspace_id) {
+    if (args.grant_host_ops !== "none" && args.caller_workspace_id && scopedMcpServers.length > 0) {
       fullPromptParts.push(
         `[Delegation Context] You are assisting node "${callerNodeId}" on workspace "${args.caller_workspace_id}" (access: ${args.grant_host_ops}). Use the peer-${callerNodeId} host_* tools on "${callerNodeId}". Prefer host_grep to locate symbols/patterns before reading targeted line ranges with host_read.`,
       );

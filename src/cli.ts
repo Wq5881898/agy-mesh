@@ -427,18 +427,47 @@ async function main(): Promise<void> {
       return;
     }
 
-    // 4. Import manual pairing string
+    // 4. Import manual pairing string (with optional --url override and JIT --ssh-tunnel)
     if (sub === "add") {
       const pairStr = args[2];
       if (!pairStr) {
-        throw new Error("Usage: agy-mesh pair add <agy-pair-v1:...>");
+        throw new Error(
+          "Usage: agy-mesh pair add <agy-pair-v1:...> [--url <http://...>] [--ssh-tunnel <user@host> --local-port <n> [--remote-port <n>] [--reverse-port <n>] [--ssh-port <n>]]",
+        );
       }
+      const urlOverride = getFlagValue(args, "--url");
+      const sshTarget = getFlagValue(args, "--ssh-tunnel");
+      const localPortStr = getFlagValue(args, "--local-port");
+      const remotePortStr = getFlagValue(args, "--remote-port");
+      const reversePortStr = getFlagValue(args, "--reverse-port");
+      const sshPortStr = getFlagValue(args, "--ssh-port");
+
+      const sshTunnel = sshTarget
+        ? {
+            sshTarget,
+            localPort: localPortStr ? Number.parseInt(localPortStr, 10) : 18765,
+            remotePort: remotePortStr ? Number.parseInt(remotePortStr, 10) : 8765,
+            reversePort: reversePortStr ? Number.parseInt(reversePortStr, 10) : undefined,
+            sshPort: sshPortStr ? Number.parseInt(sshPortStr, 10) : undefined,
+          }
+        : undefined;
+
+      const resolvedUrl =
+        urlOverride || (sshTunnel ? `http://127.0.0.1:${sshTunnel.localPort}/mcp` : undefined);
+
       const res = addPeerFromPairingString({
         pairingString: pairStr,
         cliScriptPath: path.resolve(THIS_CLI_PATH),
         skipMcpConfig: args.includes("--no-mcp-config"),
+        urlOverride: resolvedUrl,
+        sshTunnel,
       });
       console.log(`Added peer "${res.peerNodeId}" (${res.peerUrl})`);
+      if (sshTunnel) {
+        console.log(
+          `  SSH Tunnel: JIT on-demand via ${sshTunnel.sshTarget} (-L 127.0.0.1:${sshTunnel.localPort}->${sshTunnel.remotePort ?? 8765}${sshTunnel.reversePort ? `, -R 127.0.0.1:${sshTunnel.reversePort}` : ""})`,
+        );
+      }
       if (res.mcpEntry) {
         console.log(`  Registered in agy MCP config: ${res.mcpEntry}`);
       }
