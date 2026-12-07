@@ -1,5 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import net from "node:net";
+import os from "node:os";
 import type { PeerSshTunnelConfig } from "../types.js";
 
 export interface SshTunnelSpawnHandle {
@@ -39,6 +40,8 @@ export function buildSshTunnelArgs(
     "-o",
     "BatchMode=yes",
     "-o",
+    "StrictHostKeyChecking=accept-new",
+    "-o",
     "ExitOnForwardFailure=yes",
     "-o",
     "ServerAliveInterval=30",
@@ -67,9 +70,15 @@ export function buildSshTunnelArgs(
 }
 
 function defaultSpawnSsh(args: string[]): SshTunnelSpawnHandle {
+  const homeDir = os.homedir();
   const child: ChildProcess = spawn("ssh", args, {
     stdio: ["ignore", "ignore", "pipe"],
     windowsHide: true,
+    env: {
+      ...process.env,
+      HOME: process.env.HOME || homeDir,
+      USERPROFILE: process.env.USERPROFILE || homeDir,
+    },
   });
   let stderrBuf = "";
   child.stderr?.on("data", (chunk: Buffer) => {
@@ -88,7 +97,7 @@ function defaultSpawnSsh(args: string[]): SshTunnelSpawnHandle {
       }
     },
     onExit: (cb) => {
-      child.once("exit", (code, signal) => cb(code, signal, stderrBuf.trim()));
+      child.once("close", (code, signal) => cb(code, signal, stderrBuf.trim()));
       child.once("error", (err) => cb(1, null, err.message));
     },
   };
