@@ -1457,10 +1457,18 @@ export class MeshServer {
       const callerPeer = this.config.peers.find((p) => p.nodeId === callerNodeId);
       if (callerPeer) {
         const serverName = `peer-${callerNodeId}`;
+        const lightweightPeerBin = path.join(
+          path.dirname(this.cliScriptPath),
+          "peer-client",
+          "peer-bin.js",
+        );
+        const peerEntrypoint = fs.existsSync(lightweightPeerBin)
+          ? lightweightPeerBin
+          : this.cliScriptPath;
         scopedMcpServers.push({
           name: serverName,
           command: process.execPath,
-          args: [this.cliScriptPath, ...formatPeerChainArgs(callerNodeId, nextChain, taskId)],
+          args: [peerEntrypoint, ...formatPeerChainArgs(callerNodeId, nextChain, taskId)],
         });
         autoApproveMcpTools.push(...buildGrantedHostOpsAllowlist(serverName, args.grant_host_ops));
       }
