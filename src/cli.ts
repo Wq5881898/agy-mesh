@@ -21,6 +21,7 @@ import {
   uninstallService,
 } from "./cli-ops/service.js";
 import { runUp } from "./cli-ops/up.js";
+import { watchRemoteTask } from "./cli-ops/watch.js";
 import { getAgyMeshPaths } from "./config/paths.js";
 import { loadNodeConfig } from "./config/store.js";
 import { MeshServer } from "./mesh-server/index.js";
@@ -76,6 +77,8 @@ Runtime & Monitoring:
       Run single-peer stdio MCP client bridge (used for scoped reverse callbacks in ACP tasks)
   status
       Print 1-second online/busy snapshot of local node and all paired peers
+  watch --peer <node-id> --task <task-id> [--wait <seconds>]
+      Passive 5-minute long-poll watcher (0 tokens, <1s instant wakeup on completion or quota_exhausted alert)
   top
       Launch real-time terminal TUI monitor with live host_ops audit stream
   version
@@ -499,6 +502,20 @@ async function main(): Promise<void> {
   if (cmd === "status") {
     const snapshots = await collectMeshStatus();
     console.log(formatStatusTable(snapshots));
+    return;
+  }
+
+  if (cmd === "watch") {
+    const peerId = getFlagValue(args, "--peer");
+    const taskId = getFlagValue(args, "--task");
+    if (!peerId || !taskId) {
+      throw new Error("Usage: agy-mesh watch --peer <node-id> --task <task-id> [--wait <seconds>]");
+    }
+    const waitStr = getFlagValue(args, "--wait");
+    const waitSeconds = waitStr ? Number.parseInt(waitStr, 10) : undefined;
+    const result = await watchRemoteTask({ peerNodeId: peerId, taskId, waitSeconds });
+    console.log(result.formattedMessage);
+    process.exitCode = result.exitCode;
     return;
   }
 

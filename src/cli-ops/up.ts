@@ -132,6 +132,7 @@ export async function runUp(options: UpOptions): Promise<UpResult> {
   let skillRes = syncPeerSkillsInAgyConfig({
     skillsDir: paths.agyGlobalSkillsDir,
     peers: config.peers,
+    cliScriptPath: options.cliScriptPath,
   });
   const hookRes = upsertPeerHookInAgyConfig({
     hooksFile: paths.agyGlobalHooksFile,
@@ -164,6 +165,7 @@ export async function runUp(options: UpOptions): Promise<UpResult> {
         skillRes = syncPeerSkillsInAgyConfig({
           skillsDir: paths.agyGlobalSkillsDir,
           peers: config.peers,
+          cliScriptPath: options.cliScriptPath,
         });
       }
     }

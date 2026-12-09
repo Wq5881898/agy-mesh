@@ -83,7 +83,7 @@ function buildStaticTools(peerNodeId: string) {
         type: "object",
         properties: {
           task_id: { type: "string", minLength: 1 },
-          wait_seconds: { type: "integer", minimum: 0, maximum: 110, default: 45 },
+          wait_seconds: { type: "integer", minimum: 0, maximum: 300, default: 45 },
         },
         required: ["task_id"],
       },

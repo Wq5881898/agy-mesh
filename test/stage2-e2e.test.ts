@@ -12,10 +12,12 @@ import {
   AcpRunner,
   buildGrantedHostOpsAllowlist,
   classifyAcpError,
+  detectTerminalQuotaError,
   isPermissionTitleAutoApproved,
 } from "../src/acp-runner/index.js";
 import { removePeerFromAgyMcpConfig, upsertPeerInAgyMcpConfig } from "../src/cli-ops/mcp-config.js";
 import { pairWithRemoteCode } from "../src/cli-ops/pair.js";
+import { watchRemoteTask } from "../src/cli-ops/watch.js";
 import { createDefaultConfig, loadNodeConfig, saveNodeConfig } from "../src/config/store.js";
 import { inlineReferencedLocalBrainArtifacts, MeshServer } from "../src/mesh-server/index.js";
 import { TaskStore } from "../src/mesh-server/task-store.js";
@@ -30,7 +32,8 @@ function createMockAcpAgent(
     | "slow_cancel"
     | "finishing_text_near_timeout"
     | "schedule_wait"
-    | "long_in_progress_tool",
+    | "long_in_progress_tool"
+    | "quota_end_turn",
 ): acp.AgentApp {
   return acp
     .agent({ name: "mock-agy" })
@@ -188,6 +191,21 @@ function createMockAcpAgent(
           update: {
             sessionUpdate: "agent_message_chunk",
             content: { type: "text", text: "LONG_TOOL_COMPLETED" },
+          },
+        });
+        return { stopReason: "end_turn" };
+      }
+
+      if (behavior === "quota_end_turn") {
+        await new Promise((r) => setTimeout(r, 80));
+        await ctx.client.notify(acp.methods.client.session.update, {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: {
+              type: "text",
+              text: "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 94h48m50s.",
+            },
           },
         });
         return { stopReason: "end_turn" };
@@ -403,6 +421,127 @@ describe("Stage 2: ACP Runner & Error Classification", () => {
     });
     assert.equal(longToolOut.status, "completed");
     assert.equal(longToolOut.summary, "LONG_TOOL_COMPLETED");
+  });
+
+  it("passively reclassifies end_turn quota exhaustion as failed/quota_exhausted and wakes watchRemoteTask immediately", async () => {
+    const q1 = detectTerminalQuotaError(
+      "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 94h48m50s.",
+    );
+    assert.equal(q1.isQuotaError, true);
+    assert.equal(q1.resetIn, "94h48m50s");
+
+    // Must NOT false-positive on ordinary long reports mentioning the word "quota"
+    const normalReport = `Completed refactoring of billing module. ${"Details. ".repeat(80)} Updated quota display formatting in settings panel.`;
+    assert.equal(detectTerminalQuotaError(normalReport).isQuotaError, false);
+
+    // AcpRunner turns end_turn quota message into failed + quota_exhausted
+    const runner = new AcpRunner({ agyPath: "agy" });
+    const out = await runner.run({
+      taskId: "t_quota_end_turn",
+      cwd: process.cwd(),
+      prompt: "Do work",
+      mode: "accept-edits",
+      timeoutSeconds: 10,
+      inProcessAgent: createMockAcpAgent("quota_end_turn"),
+    });
+    assert.equal(out.status, "failed");
+    assert.equal(out.errorCategory, "quota_exhausted");
+    assert.ok(out.summary.includes("Individual quota reached"));
+
+    // watchRemoteTask with 300s long-poll wakes up in <1s when remote hits quota_exhausted
+    const allocPort = async (): Promise<number> =>
+      new Promise((resolve, reject) => {
+        const s = net.createServer();
+        s.once("error", reject);
+        s.listen(0, "127.0.0.1", () => {
+          const a = s.address();
+          if (!a || typeof a === "string") {
+            s.close();
+            reject(new Error("no port"));
+            return;
+          }
+          s.close(() => resolve(a.port));
+        });
+      });
+
+    const tmpWatch = fs.mkdtempSync(path.join(os.tmpdir(), "agy-mesh-watch-"));
+    let server: MeshServer | null = null;
+    try {
+      const port = await allocPort();
+      const wsDir = path.join(tmpWatch, "ws");
+      fs.mkdirSync(wsDir, { recursive: true });
+      const srvCfg = createDefaultConfig({
+        nodeId: "node-remote",
+        bindHost: "127.0.0.1",
+        port,
+        agyPath: "agy",
+        os: "linux",
+      });
+      srvCfg.workspaces.push({ id: "ws", path: wsDir, access: "readwrite" });
+      server = new MeshServer(srvCfg, {
+        stateDir: path.join(tmpWatch, "state-remote"),
+        enableUi: false,
+        inProcessAgentFactory: () => createMockAcpAgent("quota_end_turn"),
+      });
+      await server.start();
+      const win = server.openPairingWindow(60);
+
+      const callerCfgDir = path.join(tmpWatch, "cfg-caller");
+      const callerCfg = createDefaultConfig({
+        nodeId: "node-caller",
+        bindHost: "127.0.0.1",
+        port: await allocPort(),
+        agyPath: "agy",
+        os: "windows",
+      });
+      saveNodeConfig(path.join(callerCfgDir, "config.json"), callerCfg);
+      await pairWithRemoteCode({
+        targetHost: "127.0.0.1",
+        port,
+        code: win.code,
+        cliScriptPath: process.argv[1] || "cli.js",
+        configDir: callerCfgDir,
+        skipMcpConfig: true,
+      });
+
+      const paired = loadNodeConfig(path.join(callerCfgDir, "config.json")).peers[0]!;
+      const client = new Client({ name: "watch-test", version: "1.0.0" });
+      await client.connect(
+        new StreamableHTTPClientTransport(new URL(paired.url), {
+          requestInit: { headers: { Authorization: `Bearer ${paired.token}` } },
+        }),
+      );
+      const subRes = await client.callTool({
+        name: "task_submit",
+        arguments: {
+          request_id: "req_watch_quota_1",
+          task: "Trigger quota",
+          workspace_id: "ws",
+          mode: "plan",
+        },
+      });
+      const subText = (subRes.content as Array<{ type: string; text: string }>)[0]!.text;
+      const taskId = (JSON.parse(subText) as { taskId: string }).taskId;
+      await client.close();
+
+      const t0 = Date.now();
+      const watched = await watchRemoteTask({
+        peerNodeId: "node-remote",
+        taskId,
+        waitSeconds: 300,
+        configFile: path.join(callerCfgDir, "config.json"),
+      });
+      const elapsedMs = Date.now() - t0;
+      assert.equal(watched.quotaExhausted, true);
+      assert.equal(watched.status, "failed");
+      assert.equal(watched.errorCategory, "quota_exhausted");
+      assert.equal(watched.exitCode, 2);
+      assert.ok(watched.formattedMessage.includes("[ALERT: QUOTA_EXHAUSTED]"));
+      assert.ok(elapsedMs < 5000, `Expected instant wakeup <5s, got ${elapsedMs}ms`);
+    } finally {
+      await server?.stop().catch(() => undefined);
+      fs.rmSync(tmpWatch, { recursive: true, force: true });
+    }
   });
 });
 

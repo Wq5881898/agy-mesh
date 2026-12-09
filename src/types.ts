@@ -136,8 +136,8 @@ export const LIMITS = {
   ARTIFACT_CHUNK_BYTES: 256 * 1024,
   /** Default task_get long-poll wait (seconds, safely under 60s MCP client defaults). */
   TASK_GET_DEFAULT_WAIT_SECONDS: 45,
-  /** Maximum task_get long-poll wait (seconds, safely under 180s MCP timeout). */
-  TASK_GET_MAX_WAIT_SECONDS: 110,
+  /** Maximum task_get long-poll wait (seconds; supports 5-minute passive watch loops). */
+  TASK_GET_MAX_WAIT_SECONDS: 300,
   /** Recommended peer MCP timeoutSeconds. */
   PEER_MCP_TIMEOUT_SECONDS: 180,
   /** Default ACP stream idle watchdog timeout (seconds). */

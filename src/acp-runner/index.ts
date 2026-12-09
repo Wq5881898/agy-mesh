@@ -59,6 +59,33 @@ export function assertDirectAgyBinary(agyPath: string): string {
 }
 
 /**
+ * Passively detects official Antigravity/Google quota-exhaustion termination messages that
+ * `agy acp` sometimes emits as ordinary assistant text with `stopReason: "end_turn"`.
+ * Never performs any active quota probing; uses tight patterns + length guards to avoid
+ * false positives on normal reports that merely mention the word "quota".
+ */
+export function detectTerminalQuotaError(text: string): { isQuotaError: boolean; resetIn?: string } {
+  const trimmed = text.trim();
+  if (!trimmed) {
+    return { isQuotaError: false };
+  }
+  const tail = trimmed.length > 800 ? trimmed.slice(-800) : trimmed;
+  const strongPattern =
+    /individual quota reached|please upgrade your subscription to increase your limits|you have exceeded your quota|usage limit reached|model quota exhausted/i;
+  const shortOnlyPattern =
+    trimmed.length <= 400 && /quota\s+(exhausted|exceeded|reached)|rate\s*limit\s+exceeded/i.test(trimmed);
+
+  if (!strongPattern.test(tail) && !shortOnlyPattern) {
+    return { isQuotaError: false };
+  }
+  const resetMatch = tail.match(/resets in\s+([0-9]+(?:\s*[dhms])+[^\n.,;]*)/i);
+  return {
+    isQuotaError: true,
+    resetIn: resetMatch?.[1]?.trim(),
+  };
+}
+
+/**
  * Classifies official ACP / CLI errors without masking account suspension as ordinary quota exhaustion.
  */
 export function classifyAcpError(message: string): ErrorCategory {
@@ -703,6 +730,19 @@ export class AcpRunner {
         }
 
         if (promptRes.stopReason === "end_turn") {
+          const quotaCheck = detectTerminalQuotaError(textOut);
+          if (quotaCheck.isQuotaError) {
+            return {
+              taskId: request.taskId,
+              status: "failed",
+              summary: textOut,
+              stopReason: promptRes.stopReason,
+              errorCategory: "quota_exhausted",
+              toolEvents,
+              stderrTail,
+              sessionId: activeSessionId,
+            };
+          }
           return {
             taskId: request.taskId,
             status: "completed",

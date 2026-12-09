@@ -161,7 +161,11 @@ export function upsertUnifiedRouterInAgyMcpConfig(params: {
 
 export const MANAGED_PEER_SKILL_MARKER = "<!-- agy-mesh:managed-peer-skill -->";
 
-export const PEER_SKILL_MARKDOWN = `---
+export function renderPeerSkillMarkdown(cliScriptPath?: string): string {
+  const watchCmd = cliScriptPath
+    ? `node "${path.resolve(cliScriptPath)}" watch`
+    : "agy-mesh watch";
+  return `---
 name: peer
 description: >-
   List live agy-mesh nodes (instant via hook) or delegate tasks to a remote machine.
@@ -190,10 +194,14 @@ ${MANAGED_PEER_SKILL_MARKER}
      - \`grant_host_ops\`: \`"readonly"\` for reviews/audits, \`"verify"\` for tests/probes, \`"readwrite"\` for code edits
      - \`mode\`: \`"plan"\` for read-only analysis, \`"accept-edits"\` for implementation
      - **Omit \`timeout_seconds\`** unless the user explicitly requested a custom limit (peers default to \`3600s\` + 30s finish-writing grace period).
-4. **Poll & Report Concisely**:
-   - Poll \`agy-mesh/task_get\` with the same \`peer\` and \`task_id\` until a terminal status (\`completed\`, \`failed\`, \`timed_out\`, \`needs_approval\`, \`cancelled\`).
-   - Report the target \`peer\`, \`taskId\`, final status, and verified result.
+4. **Wait & Alert Without Blind Timers**:
+   - For short tasks (<2 min), poll \`agy-mesh/task_get\` with the same \`peer\` and \`task_id\` until terminal status.
+   - For long tasks, **DO NOT sleep on a long \`schedule\` timer** (which would miss early \`quota_exhausted\` or failure stops). Instead, launch \`${watchCmd} --peer <nodeId> --task <taskId>\` as a background \`run_command\` task (5-minute passive long-poll, 0 tokens, wakes you within <1s on completion or \`[ALERT: QUOTA_EXHAUSTED]\`) and end your turn to wait for its completion notification.
+   - Once woken up, call \`agy-mesh/task_get(peer, task_id, wait_seconds=0)\` once to retrieve the full output (and auto-unplug any JIT SSH tunnel), then report the target \`peer\`, \`taskId\`, final status, and verified result (or alert the user immediately if \`quota_exhausted\`).
 `;
+}
+
+export const PEER_SKILL_MARKDOWN = renderPeerSkillMarkdown();
 
 /**
  * Converts a peer `nodeId` into a valid lowercase hyphenated Antigravity skill name
@@ -217,10 +225,13 @@ function extractHostPort(url: string): string {
   }
 }
 
-export function renderPerPeerSkillMarkdown(peer: PeerDefinition): string {
+export function renderPerPeerSkillMarkdown(peer: PeerDefinition, cliScriptPath?: string): string {
   const skillName = toPeerSkillName(peer.nodeId);
   const osLabel = peer.os ?? "unknown";
   const hostPort = extractHostPort(peer.url);
+  const watchCmd = cliScriptPath
+    ? `node "${path.resolve(cliScriptPath)}" watch`
+    : "agy-mesh watch";
   return `---
 name: ${skillName}
 description: >-
@@ -237,7 +248,7 @@ ${MANAGED_PEER_SKILL_MARKER}
   - Include \`caller_workspace_id\` (current local workspace absolute path) whenever \`${peer.nodeId}\` needs to inspect or edit files here.
   - Choose \`grant_host_ops\` (\`"readonly"\` / \`"verify"\` / \`"readwrite"\`) and \`mode\` (\`"plan"\` / \`"accept-edits"\`) to match the user's request.
   - **Omit \`timeout_seconds\`** unless the user explicitly requested a custom limit.
-- Poll \`agy-mesh/task_get\` with \`peer: "${peer.nodeId}"\` until terminal status and report concisely.
+- For short tasks, poll \`agy-mesh/task_get\` with \`peer: "${peer.nodeId}"\` until terminal status. For long tasks (>2 min), **DO NOT sleep on a long \`schedule\` timer**; run \`${watchCmd} --peer ${peer.nodeId} --task <taskId>\` in the background (5-min passive long-poll, <1s instant wakeup on completion or \`quota_exhausted\`), then call \`agy-mesh/task_get(peer="${peer.nodeId}", task_id="<taskId>", wait_seconds=0)\` once woken up and report concisely.
 `;
 }
 
@@ -257,12 +268,15 @@ function writeFileIfChanged(filePath: string, content: string): boolean {
  * Installs or updates the global `/peer` skill at `~/.gemini/config/skills/peer/SKILL.md`.
  * Does NOT modify `~/.gemini/config/GEMINI.md`.
  */
-export function installPeerSkillInAgyConfig(skillsDir: string): {
+export function installPeerSkillInAgyConfig(
+  skillsDir: string,
+  cliScriptPath?: string,
+): {
   skillFile: string;
   changed: boolean;
 } {
   const skillFile = path.join(skillsDir, "peer", "SKILL.md");
-  const changed = writeFileIfChanged(skillFile, PEER_SKILL_MARKDOWN);
+  const changed = writeFileIfChanged(skillFile, renderPeerSkillMarkdown(cliScriptPath));
   return { skillFile, changed };
 }
 
@@ -277,6 +291,7 @@ export function installPeerSkillInAgyConfig(skillsDir: string): {
 export function syncPeerSkillsInAgyConfig(params: {
   skillsDir: string;
   peers: PeerDefinition[];
+  cliScriptPath?: string;
 }): {
   baseSkillFile: string;
   peerSkills: Array<{ nodeId: string; skillName: string; skillFile: string }>;
@@ -284,7 +299,7 @@ export function syncPeerSkillsInAgyConfig(params: {
   changed: boolean;
 } {
   fs.mkdirSync(params.skillsDir, { recursive: true });
-  const baseRes = installPeerSkillInAgyConfig(params.skillsDir);
+  const baseRes = installPeerSkillInAgyConfig(params.skillsDir, params.cliScriptPath);
   let changed = baseRes.changed;
 
   const desiredSkillNames = new Set<string>();
@@ -294,7 +309,7 @@ export function syncPeerSkillsInAgyConfig(params: {
     const skillName = toPeerSkillName(peer.nodeId);
     desiredSkillNames.add(skillName);
     const skillFile = path.join(params.skillsDir, skillName, "SKILL.md");
-    const content = renderPerPeerSkillMarkdown(peer);
+    const content = renderPerPeerSkillMarkdown(peer, params.cliScriptPath);
     if (writeFileIfChanged(skillFile, content)) {
       changed = true;
     }
