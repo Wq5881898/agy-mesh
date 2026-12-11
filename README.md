@@ -52,16 +52,14 @@
 ### Windows (PowerShell)
 ```powershell
 irm https://raw.githubusercontent.com/Wq5881898/agy-mesh/main/scripts/install.ps1 | iex
-agy-mesh up
 ```
 
 ### Ubuntu / Linux (Bash)
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Wq5881898/agy-mesh/main/scripts/install.sh | bash
-agy-mesh up
 ```
 
-在同 Tailscale 账号的每台机器上执行上述命令即可自动完成初始化、安装开机常驻服务、零密钥双向全网互联、注册统一 `agy-mesh` MCP 与 `/peer-*` Skill。
+只需这一行命令，即可在同 Tailscale 账号的每台机器上自动完成拉取编译、`agy-mesh up` 初始化、安装开机常驻服务、零密钥双向全网互联、注册统一 `agy-mesh` MCP、`/peer-*` Tab 补全 Skill 与 `hooks.json`（如需仅安装不自动组网，可设置环境变量 `AGY_MESH_NO_UP=1`）。
 
 ---
 

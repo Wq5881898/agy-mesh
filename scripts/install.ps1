@@ -74,5 +74,10 @@ if ([string]::IsNullOrEmpty($userPath)) {
 }
 
 $env:Path = "$binDir;$env:Path"
-Write-Host "[agy-mesh] Installed successfully! Running doctor..."
-& $cmdWrapper doctor
+if ($env:AGY_MESH_NO_UP -eq "1") {
+  Write-Host "[agy-mesh] Installed successfully! (Skipped auto 'up' because AGY_MESH_NO_UP=1)"
+  & $cmdWrapper doctor
+} else {
+  Write-Host "[agy-mesh] Installed successfully! Bringing node up and joining mesh..."
+  & $cmdWrapper up
+}

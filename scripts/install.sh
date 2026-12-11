@@ -52,4 +52,10 @@ if [[ ":$PATH:" != *":$BIN_DIR:"* ]]; then
   echo "[agy-mesh] Note: add '$BIN_DIR' to your PATH (e.g., export PATH=\"\$HOME/.local/bin:\$PATH\")."
 fi
 
-"$BIN_DIR/agy-mesh" doctor || true
+if [[ "${AGY_MESH_NO_UP:-0}" == "1" ]]; then
+  echo "[agy-mesh] Installed successfully! (Skipped auto 'up' because AGY_MESH_NO_UP=1)"
+  "$BIN_DIR/agy-mesh" doctor || true
+else
+  echo "[agy-mesh] Bringing node up and joining mesh..."
+  "$BIN_DIR/agy-mesh" up
+fi
