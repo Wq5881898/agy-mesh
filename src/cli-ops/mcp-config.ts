@@ -178,6 +178,7 @@ ${MANAGED_PEER_SKILL_MARKER}
 ## Non-Negotiable Safety & Routing Rules
 - **NEVER silently substitute another node.** Every \`nodeId\` is a distinct machine with its own OS and tools. If the user asks for a specific \`nodeId\`, you MUST target that exact \`peer\`. If it is missing, offline, or MCP tools are unavailable in the current session, **STOP and report clearly** — never silently reroute to another peer.
 - **NEVER guess peer names from memory.**
+- **Hand off the WHOLE block, then stay lean.** Once a task is delegated, do NOT redo, duplicate, or interleave the same read/run/edit work locally. Write a self-contained brief (goal, acceptance criteria, what to report), submit once, wait once (via \`watch\`), then read only the final summary. Do not poll in tight loops or re-read large logs the peer already summarized; ask the peer for a concise report (status, changed files, test results) instead.
 
 ## Workflow
 
@@ -244,6 +245,7 @@ ${MANAGED_PEER_SKILL_MARKER}
 
 - **Hard-locked target**: \`peer="${peer.nodeId}"\` (OS: \`${osLabel}\`, endpoint: \`${hostPort}\`).
 - **NEVER substitute another node.** If \`agy-mesh\` MCP is unavailable or \`${peer.nodeId}\` returns an error / is offline, STOP and report clearly.
+- **Hand off the WHOLE block, then stay lean**: do NOT redo or interleave the same read/run/edit work locally after delegating. Write a self-contained brief (goal, acceptance criteria, ask for a concise final report), submit once, wait once, read only the final summary.
 - **1-turn dispatch**: Call \`agy-mesh/task_submit\` directly with \`peer: "${peer.nodeId}"\` (no redundant pre-flight \`mesh_peers\` call needed).
   - Include \`caller_workspace_id\` (current local workspace absolute path) whenever \`${peer.nodeId}\` needs to inspect or edit files here.
   - Choose \`grant_host_ops\` (\`"readonly"\` / \`"verify"\` / \`"readwrite"\`) and \`mode\` (\`"plan"\` / \`"accept-edits"\`) to match the user's request.
