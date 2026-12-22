@@ -30,6 +30,12 @@ export const PeerSchema = z.object({
     .min(1)
     .max(64)
     .regex(/^[a-zA-Z0-9._-]+$/),
+  alias: z
+    .string()
+    .min(1)
+    .max(32)
+    .regex(/^[a-zA-Z0-9._-]+$/)
+    .optional(),
   url: z.string().url(),
   token: z.string().min(16),
   os: z.enum(["windows", "linux", "darwin", "other"]).optional(),

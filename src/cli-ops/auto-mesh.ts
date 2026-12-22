@@ -123,9 +123,11 @@ export async function requestAutoJoinPeer(params: {
     }
 
     const nowIso = new Date().toISOString();
+    const keptAlias = params.selfConfig.peers.find((p) => p.nodeId === data.nodeId)?.alias;
     params.selfConfig.peers = params.selfConfig.peers.filter((p) => p.nodeId !== data.nodeId);
     params.selfConfig.peers.push({
       nodeId: data.nodeId,
+      alias: keptAlias,
       url: targetMcpUrl,
       token: data.tokenForPeer,
       os: data.os,

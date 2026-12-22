@@ -64,7 +64,10 @@ function matchPeerToken(peers: PeerDefinition[], rawToken: string): PeerDefiniti
   const lower = token.toLowerCase();
   const normalizedSlashName = lower.startsWith("peer-") ? lower : `peer-${lower}`;
   return peers.find(
-    (p) => p.nodeId.toLowerCase() === lower || toSkillName(p.nodeId) === normalizedSlashName,
+    (p) => p.nodeId.toLowerCase() === lower ||
+      p.alias?.toLowerCase() === lower ||
+      toSkillName(p.alias ?? p.nodeId) === normalizedSlashName ||
+      toSkillName(p.nodeId) === normalizedSlashName,
   );
 }
 
@@ -72,7 +75,12 @@ function looksLikePeerIdentifier(token: string): boolean {
   return /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(token);
 }
 
-function formatLivePeerTable(selfNodeId: string, peers: LivePeerSummary[]): string {
+function formatLivePeerTable(
+  selfNodeId: string,
+  peers: LivePeerSummary[],
+  defs: PeerDefinition[] = [],
+): string {
+  const aliasOf = (id: string): string | undefined => defs.find((d) => d.nodeId === id)?.alias;
   if (peers.length === 0) {
     return [
       `### agy-mesh 节点清单（本机：\`${selfNodeId}\`）`,
@@ -82,13 +90,13 @@ function formatLivePeerTable(selfNodeId: string, peers: LivePeerSummary[]): stri
   }
 
   const rows = peers.map((p) => {
-    const slash = `/${toSkillName(p.nodeId)}`;
+    const slash = `/${toSkillName(aliasOf(p.nodeId) ?? p.nodeId)}`;
     const state = p.online ? `UP · ${p.detail}` : `OFFLINE (${p.detail})`;
     const hostPort = extractHostPort(p.url);
-    return `| \`${slash}\` | \`${p.nodeId}\` | ${p.os} | ${state} | \`${hostPort}\` |`;
+    return `| \`${slash}\` | \`${p.nodeId}${aliasOf(p.nodeId) ? ` (${aliasOf(p.nodeId)})` : ""}\` | ${p.os} | ${state} | \`${hostPort}\` |`;
   });
 
-  const exampleSlash = `/${toSkillName(peers[0]!.nodeId)}`;
+  const exampleSlash = `/${toSkillName(aliasOf(peers[0]!.nodeId) ?? peers[0]!.nodeId)}`;
   return [
     `### agy-mesh 节点清单（本机：\`${selfNodeId}\`）`,
     "",
@@ -279,14 +287,14 @@ export async function handlePeerPreInvocationHook(
         [
           `### 未找到节点 \`${slashSlug}\`（已直接拦截，未调用模型）`,
           "",
-          formatLivePeerTable(config.nodeId, livePeers),
+          formatLivePeerTable(config.nodeId, livePeers, config.peers),
         ].join("\n"),
       );
     }
 
     if (!restAfterCmd) {
       const status = await probeSinglePeer(config, matched, options);
-      const slash = `/${toSkillName(matched.nodeId)}`;
+      const slash = `/${toSkillName(matched.alias ?? matched.nodeId)}`;
       const stateText = status.online ? `UP · ${status.detail}` : `OFFLINE (${status.detail})`;
       return terminateWithMarkdown(
         [
@@ -314,7 +322,7 @@ export async function handlePeerPreInvocationHook(
 
   if (!restAfterCmd) {
     const livePeers = await probeAllPeers(config, options);
-    return terminateWithMarkdown(formatLivePeerTable(config.nodeId, livePeers));
+    return terminateWithMarkdown(formatLivePeerTable(config.nodeId, livePeers, config.peers));
   }
 
   const spaceIdx = restAfterCmd.search(/\s/);
@@ -325,7 +333,7 @@ export async function handlePeerPreInvocationHook(
   if (matched) {
     if (!trailingTask) {
       const status = await probeSinglePeer(config, matched, options);
-      const slash = `/${toSkillName(matched.nodeId)}`;
+      const slash = `/${toSkillName(matched.alias ?? matched.nodeId)}`;
       const stateText = status.online ? `UP · ${status.detail}` : `OFFLINE (${status.detail})`;
       return terminateWithMarkdown(
         [
@@ -357,7 +365,7 @@ export async function handlePeerPreInvocationHook(
       [
         `### 未知节点 \`${firstToken}\`（已直接拦截，未调用模型）`,
         "",
-        formatLivePeerTable(config.nodeId, livePeers),
+        formatLivePeerTable(config.nodeId, livePeers, config.peers),
       ].join("\n"),
     );
   }

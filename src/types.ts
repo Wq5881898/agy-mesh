@@ -57,6 +57,8 @@ export interface PeerSshTunnelConfig {
 
 export interface PeerDefinition {
   nodeId: string;
+  /** Optional LOCAL-ONLY short name (e.g. "qc"). Used for `/peer-<alias>` skills and accepted anywhere a peer is named. Never sent to the remote node. */
+  alias?: string;
   url: string;
   token: string;
   os?: NodeOs;

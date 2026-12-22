@@ -178,6 +178,7 @@ ${MANAGED_PEER_SKILL_MARKER}
 ## Non-Negotiable Safety & Routing Rules
 - **NEVER silently substitute another node.** Every \`nodeId\` is a distinct machine with its own OS and tools. If the user asks for a specific \`nodeId\`, you MUST target that exact \`peer\`. If it is missing, offline, or MCP tools are unavailable in the current session, **STOP and report clearly** — never silently reroute to another peer.
 - **NEVER guess peer names from memory.**
+- **Short aliases**: \`mesh_peers\` may list an \`alias\` per node (e.g. \`qc\` for node \`qcalg\`). When the user says "send it to qc", map the alias to that node and pass either the alias or the full \`nodeId\` as \`peer\`; both resolve to the same machine. If the name matches no nodeId or alias, ask — never guess.
 - **Hand off the WHOLE block, then stay lean.** Once a task is delegated, do NOT redo, duplicate, or interleave the same read/run/edit work locally. Write a self-contained brief (goal, acceptance criteria, what to report), submit once, wait once (via \`watch\`), then read only the final summary. Do not poll in tight loops or re-read large logs the peer already summarized; ask the peer for a concise report (status, changed files, test results) instead.
 
 ## Workflow
@@ -227,7 +228,10 @@ function extractHostPort(url: string): string {
 }
 
 export function renderPerPeerSkillMarkdown(peer: PeerDefinition, cliScriptPath?: string): string {
-  const skillName = toPeerSkillName(peer.nodeId);
+  const skillName = toPeerSkillName(peer.alias ?? peer.nodeId);
+  const aliasLine = peer.alias
+    ? `\n  Short name "${peer.alias}" (full nodeId "${peer.nodeId}"): use this skill whenever the user says to dispatch/assign/delegate a task to "${peer.alias}" or "${peer.nodeId}".`
+    : "";
   const osLabel = peer.os ?? "unknown";
   const hostPort = extractHostPort(peer.url);
   const watchCmd = cliScriptPath
@@ -237,7 +241,7 @@ export function renderPerPeerSkillMarkdown(peer: PeerDefinition, cliScriptPath?:
 name: ${skillName}
 description: >-
   [${osLabel}] Delegate a task directly to agy-mesh node "${peer.nodeId}" (${hostPort}).
-  Hard-locks peer="${peer.nodeId}" with zero cross-node fallback.
+  Hard-locks peer="${peer.nodeId}" with zero cross-node fallback.${aliasLine}
 ---
 
 ${MANAGED_PEER_SKILL_MARKER}
@@ -308,7 +312,7 @@ export function syncPeerSkillsInAgyConfig(params: {
   const peerSkills: Array<{ nodeId: string; skillName: string; skillFile: string }> = [];
 
   for (const peer of params.peers) {
-    const skillName = toPeerSkillName(peer.nodeId);
+    const skillName = toPeerSkillName(peer.alias ?? peer.nodeId);
     desiredSkillNames.add(skillName);
     const skillFile = path.join(params.skillsDir, skillName, "SKILL.md");
     const content = renderPerPeerSkillMarkdown(peer, params.cliScriptPath);

@@ -31,6 +31,7 @@ const TERMINAL_TASK_STATUSES = new Set([
 
 export interface LivePeerSummary {
   nodeId: string;
+  alias?: string;
   os: string;
   url: string;
   online: boolean;
@@ -66,6 +67,17 @@ export function resolvePeerStrict(
   if (exact) {
     return { ok: true, peer: exact };
   }
+  // Local short alias (e.g. "qc"), case-insensitive, optionally prefixed with "peer-".
+  {
+    const lower = raw.toLowerCase();
+    const bare = lower.startsWith("peer-") ? lower.slice("peer-".length) : lower;
+    const byAlias = config.peers.find(
+      (p) => p.alias && (p.alias.toLowerCase() === lower || p.alias.toLowerCase() === bare),
+    );
+    if (byAlias) {
+      return { ok: true, peer: byAlias };
+    }
+  }
   // Allow "peer-<id>" shorthand ONLY if <id> matches an exact configured nodeId
   if (raw.startsWith("peer-")) {
     const stripped = raw.slice("peer-".length);
@@ -75,7 +87,7 @@ export function resolvePeerStrict(
     }
   }
 
-  const available = config.peers.map((p) => p.nodeId);
+  const available = config.peers.map((p) => (p.alias ? `${p.nodeId} (alias: ${p.alias})` : p.nodeId));
   return {
     ok: false,
     errorText: JSON.stringify(
@@ -104,6 +116,7 @@ export async function probeLiveMeshPeers(
       if (peer.sshTunnel && !(isTunnelOpen?.(peer.nodeId) ?? false)) {
         return {
           nodeId: peer.nodeId,
+          alias: peer.alias,
           os: peer.os ?? "unknown",
           url: peer.url,
           online: true,
@@ -116,6 +129,7 @@ export async function probeLiveMeshPeers(
       if (!checkOnline) {
         return {
           nodeId: peer.nodeId,
+          alias: peer.alias,
           os: peer.os ?? "unknown",
           url: peer.url,
           online: true,
@@ -184,7 +198,10 @@ export async function probeLiveMeshPeers(
 
   return {
     selfNodeId: config.nodeId,
-    peers,
+    peers: peers.map((p) => ({
+      ...p,
+      alias: config.peers.find((d) => d.nodeId === p.nodeId)?.alias,
+    })),
   };
 }
 

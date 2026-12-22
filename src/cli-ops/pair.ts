@@ -78,9 +78,11 @@ export function addPeerFromPairingString(params: {
   }
 
   const finalUrl = params.urlOverride?.trim() || payload.url;
+  const keptAliasA = config.peers.find((p) => p.nodeId === payload.nodeId)?.alias;
   config.peers = config.peers.filter((p) => p.nodeId !== payload.nodeId);
   config.peers.push({
     nodeId: payload.nodeId,
+    alias: keptAliasA,
     url: finalUrl,
     token: payload.token,
     os: payload.os,
@@ -168,9 +170,11 @@ export async function pairWithRemoteCode(params: {
   });
 
   // Save outbound peer credential
+  const keptAliasB = config.peers.find((p) => p.nodeId === body.nodeId)?.alias;
   config.peers = config.peers.filter((p) => p.nodeId !== body.nodeId);
   config.peers.push({
     nodeId: body.nodeId,
+    alias: keptAliasB,
     url: body.url,
     token: body.tokenForPeer,
     os: body.os,

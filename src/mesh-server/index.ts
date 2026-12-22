@@ -553,9 +553,11 @@ export class MeshServer {
         issuedAt: nowIso,
       });
 
+      const keptAliasC = this.config.peers.find((p) => p.nodeId === body.callerNodeId)?.alias;
       this.config.peers = this.config.peers.filter((p) => p.nodeId !== body.callerNodeId);
       this.config.peers.push({
         nodeId: body.callerNodeId,
+        alias: keptAliasC,
         url: body.callerUrl,
         token: body.tokenForCaller,
         os: body.callerOs,
@@ -725,9 +727,11 @@ export class MeshServer {
         issuedAt: nowIso,
       });
 
+      const keptAliasD = this.config.peers.find((p) => p.nodeId === peerNodeId)?.alias;
       this.config.peers = this.config.peers.filter((p) => p.nodeId !== peerNodeId);
       this.config.peers.push({
         nodeId: peerNodeId,
+        alias: keptAliasD,
         url: peerUrlRaw,
         token: tokenForAcceptor,
         os: body.peerOs,

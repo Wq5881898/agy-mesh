@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { setPeerAlias } from "./cli-ops/alias.js";
 import { discoverTailscaleMeshNodes, formatDiscoveredTable } from "./cli-ops/discover.js";
 import { formatDoctorReport, runDoctor } from "./cli-ops/doctor.js";
 import { parseWorkspaceSpec, runInit } from "./cli-ops/init.js";
@@ -497,6 +498,38 @@ async function main(): Promise<void> {
     }
 
     throw new Error('Invalid pair arguments. Run "agy-mesh --help" for pair usage.');
+  }
+
+  if (cmd === "alias") {
+    // agy-mesh alias <peer> <short-name> | agy-mesh alias <peer> --clear
+    const peerRef = args[1];
+    const clear = args.includes("--clear");
+    const shortName = args[2] && !args[2].startsWith("--") ? args[2] : undefined;
+    if (!peerRef || (!clear && !shortName)) {
+      throw new Error("Usage: agy-mesh alias <peer> <short-name> [--no-restart]  |  agy-mesh alias <peer> --clear");
+    }
+    const res = setPeerAlias({
+      peer: peerRef,
+      alias: clear ? null : shortName!,
+      cliScriptPath: path.resolve(THIS_CLI_PATH),
+    });
+    console.log(
+      res.alias
+        ? `Peer "${res.nodeId}" is now also known as "${res.alias}" (skill: /peer-${res.alias.toLowerCase()}).`
+        : `Alias cleared for peer "${res.nodeId}".`,
+    );
+    console.log(`Skills: ${res.skills.map((s) => `/${s}`).join(", ")}${res.removedSkills.length ? ` (removed: ${res.removedSkills.join(", ")})` : ""}`);
+    if (!args.includes("--no-restart")) {
+      const snaps = await collectMeshStatus();
+      const self = snaps.find((s) => s.self);
+      if (self && self.activeTasks > 0) {
+        console.log(`Local daemon is busy (${self.activeTasks} active task(s)); NOT restarting. Run "agy-mesh service restart" when idle to apply the alias to the running daemon.`);
+      } else {
+        const r = await restartService({ cliScriptPath: path.resolve(THIS_CLI_PATH) });
+        console.log(`Daemon restarted (${r.healthy ? "HEALTHY" : "UNHEALTHY"}).`);
+      }
+    }
+    return;
   }
 
   if (cmd === "status") {
