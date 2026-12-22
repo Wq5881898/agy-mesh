@@ -201,7 +201,7 @@ async function probeAllPeers(
   config: NodeConfig,
   options: PeerHookOptions,
 ): Promise<LivePeerSummary[]> {
-  const timeoutMs = options.probeTimeoutMs ?? 1500;
+  const timeoutMs = options.probeTimeoutMs ?? 4000;
   if (options.probePeersFn) {
     return options.probePeersFn(config, timeoutMs);
   }

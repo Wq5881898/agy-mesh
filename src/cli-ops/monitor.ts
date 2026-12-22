@@ -19,7 +19,7 @@ export interface NodeStatusSnapshot {
 async function fetchStatus(
   url: string,
   token: string | undefined,
-  timeoutMs = 5000,
+  timeoutMs = 8000,
 ): Promise<{
   ok: boolean;
   data?: {

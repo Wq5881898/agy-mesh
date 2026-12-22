@@ -107,7 +107,7 @@ export function resolvePeerStrict(
 export async function probeLiveMeshPeers(
   config: NodeConfig,
   checkOnline = true,
-  timeoutMs = 3500,
+  timeoutMs = 8000,
   isTunnelOpen?: (peerNodeId: string) => boolean,
 ): Promise<{ selfNodeId: string; peers: LivePeerSummary[] }> {
   const peers = await Promise.all(
@@ -444,7 +444,7 @@ export function createMeshRouterMcpServer(options: MeshRouterOptions): {
     },
     async (args) => {
       const config = loadNodeConfig(options.configFile);
-      const result = await probeLiveMeshPeers(config, args.check_online, 3500, (id) =>
+      const result = await probeLiveMeshPeers(config, args.check_online, 8000, (id) =>
         tunnelManager.isOpen(id),
       );
       return {
